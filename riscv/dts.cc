@@ -23,6 +23,9 @@ std::string make_dts(size_t insns_per_rtc_tick, size_t cpu_hz,
   reg_t pmpregions = cfg->pmpregions;
   reg_t pmpgranularity = cfg->pmpgranularity;
   isa_parser_t isa(cfg->isa, cfg->priv);
+  auto emit_addr = [](std::stringstream& s, reg_t addr) {
+    s << "0x" << std::hex << (addr >> 32) << " 0x" << (addr & (uint32_t)-1) << std::dec;
+  };
 
   std::stringstream s;
   s << std::dec <<
@@ -36,8 +39,12 @@ std::string make_dts(size_t insns_per_rtc_tick, size_t cpu_hz,
          "  chosen {\n"
          "    stdout-path = &SERIAL0;\n";
   if (initrd_start < initrd_end) {
-    s << "    linux,initrd-start = <" << (size_t)initrd_start << ">;\n"
-         "    linux,initrd-end = <" << (size_t)initrd_end << ">;\n";
+    s << "    linux,initrd-start = <";
+    emit_addr(s, initrd_start);
+    s << ">;\n"
+         "    linux,initrd-end = <";
+    emit_addr(s, initrd_end);
+    s << ">;\n";
     if (!bootargs)
       bootargs = "root=/dev/ram " DEFAULT_KERNEL_BOOTARGS;
   } else {
@@ -438,6 +445,61 @@ int fdt_parse_hartid(const void *fdt, int cpu_offset, uint32_t *hartid)
 
   if (hartid)
     *hartid = fdt32_to_cpu(*val);
+
+  return 0;
+}
+
+int fdt_parse_imsics(const void *fdt, reg_t *imsic_m_addr, reg_t *imsic_s_addr, const char *compatible)
+{
+  int nodeoffset = -1, len, rc;
+  const fdt32_t *p;
+  int val;
+
+  for (int i = 0; i < IMSIC_FILE_LEVEL_NUM; i++) {
+    nodeoffset = fdt_node_offset_by_compatible(fdt, nodeoffset, compatible);
+    if (nodeoffset < 0)
+      continue;
+
+    reg_t addr = 0;
+    rc = fdt_get_node_addr_size(fdt, nodeoffset, &addr, NULL, "reg");
+    if (rc < 0)
+      return -ENODEV;
+
+    p = (fdt32_t *)fdt_getprop(fdt, nodeoffset, "interrupts-extended", &len);
+    if (!p)
+      return -ENODEV;
+
+    val = fdt32_to_cpu(p[1]);
+    if (val == IRQ_M_EXT && imsic_m_addr)
+      *imsic_m_addr = addr;
+    if (val == IRQ_S_EXT && imsic_s_addr)
+      *imsic_s_addr = addr;
+  }
+  return 0;
+}
+
+int fdt_parse_aplic(const void *fdt, reg_t *aplic_m_addr, reg_t *aplic_s_addr, const char *compatible)
+{
+  int nodeoffset = -1, len, rc;
+  const fdt32_t *p;
+
+  for (int i = 0; i < IMSIC_FILE_LEVEL_NUM; i++) {
+    nodeoffset = fdt_node_offset_by_compatible(fdt, nodeoffset, compatible);
+    if (nodeoffset < 0)
+      return nodeoffset;
+
+    reg_t addr = 0;
+    rc = fdt_get_node_addr_size(fdt, nodeoffset, &addr, NULL, "reg");
+    if (rc < 0)
+      return -ENODEV;
+
+    p = (fdt32_t *)fdt_getprop(fdt, nodeoffset, "riscv,children", &len);
+
+    if (p && aplic_m_addr)
+      *aplic_m_addr = addr;
+    else if (!p && aplic_s_addr)
+      *aplic_s_addr = addr;
+  }
 
   return 0;
 }
