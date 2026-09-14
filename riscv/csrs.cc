@@ -84,52 +84,15 @@ bool basic_csr_t::unlogged_write(const reg_t val) noexcept {
   return true;
 }
 
-// implement class pmpaddr_csr_t
-pmpaddr_csr_t::pmpaddr_csr_t(processor_t* const proc, const reg_t addr):
+// implement class base_pmpaddr_csr_t
+base_pmpaddr_csr_t::base_pmpaddr_csr_t(processor_t* const proc, const reg_t addr, const size_t idx):
   csr_t(proc, addr),
   val(0),
   cfg(0),
-  pmpidx(address - CSR_PMPADDR0) {
+  pmpidx(idx) {
 }
 
-void pmpaddr_csr_t::verify_permissions(insn_t insn, bool write) const {
-  csr_t::verify_permissions(insn, write);
-  // If n_pmp is zero, that means pmp is not implemented hence raise
-  // trap if it tries to access the csr. I would prefer to implement
-  // this by not instantiating any pmpaddr_csr_t for these regs, but
-  // n_pmp can change after reset() is run.
-  if (proc->n_pmp == 0)
-    throw trap_illegal_instruction(insn.bits());
-}
-
-reg_t pmpaddr_csr_t::read() const noexcept {
-  if ((cfg & PMP_A) >= PMP_NAPOT)
-    return val | (~proc->pmp_tor_mask() >> 1);
-  return val & proc->pmp_tor_mask();
-}
-
-bool pmpaddr_csr_t::unlogged_write(const reg_t val) noexcept {
-  // If no PMPs are configured, disallow access to all. Otherwise,
-  // allow access to all, but unimplemented ones are hardwired to
-  // zero. Note that n_pmp can change after reset(); otherwise I would
-  // implement this in state_t::reset() by instantiating the correct
-  // number of pmpaddr_csr_t.
-  if (proc->n_pmp == 0)
-    return false;
-
-  const bool lock_bypass = state->mseccfg->get_rlb();
-  const bool locked = !lock_bypass && (cfg & PMP_L);
-
-  if (pmpidx < proc->n_pmp && !locked && !next_locked_and_tor()) {
-    this->val = val & ((reg_t(1) << (proc->paddr_bits() - PMP_SHIFT)) - 1);
-  }
-  else
-    return false;
-  proc->get_mmu()->flush_tlb();
-  return true;
-}
-
-bool pmpaddr_csr_t::next_locked_and_tor() const noexcept {
+bool base_pmpaddr_csr_t::next_locked_and_tor() const noexcept {
   if (pmpidx+1 >= state->max_pmp) return false;  // this is the last entry
   const bool lock_bypass = state->mseccfg->get_rlb();
   const bool next_locked = !lock_bypass && (state->pmpaddr[pmpidx+1]->cfg & PMP_L);
@@ -137,22 +100,27 @@ bool pmpaddr_csr_t::next_locked_and_tor() const noexcept {
   return next_locked && next_tor;
 }
 
-reg_t pmpaddr_csr_t::tor_paddr() const noexcept {
+reg_t base_pmpaddr_csr_t::tor_paddr() const noexcept {
   return (val & proc->pmp_tor_mask()) << PMP_SHIFT;
 }
 
-reg_t pmpaddr_csr_t::tor_base_paddr() const noexcept {
+reg_t base_pmpaddr_csr_t::tor_base_paddr() const noexcept {
   if (pmpidx == 0) return 0;  // entry 0 always uses 0 as base
   return state->pmpaddr[pmpidx-1]->tor_paddr();
 }
 
-reg_t pmpaddr_csr_t::napot_mask() const noexcept {
+reg_t base_pmpaddr_csr_t::napot_mask() const noexcept {
   bool is_na4 = (cfg & PMP_A) == PMP_NA4;
   reg_t mask = (val << 1) | (!is_na4) | ~proc->pmp_tor_mask();
   return ~(mask & ~(mask + 1)) << PMP_SHIFT;
 }
 
-bool pmpaddr_csr_t::match4(reg_t addr) const noexcept {
+bool base_pmpaddr_csr_t::match4(reg_t addr) const noexcept {
+  if (proc->extension_enabled_const(EXT_SSPMPEN) && (pmpidx >= proc->n_pmp)) {
+    if (!((state->spmpen->read() >> (pmpidx - proc->n_pmp)) & 1))
+      return false;
+  }
+
   if ((cfg & PMP_A) == 0) return false;
   bool is_tor = (cfg & PMP_A) == PMP_TOR;
   if (is_tor) return tor_base_paddr() <= addr && addr < tor_paddr();
@@ -160,7 +128,12 @@ bool pmpaddr_csr_t::match4(reg_t addr) const noexcept {
   return ((addr ^ tor_paddr()) & napot_mask()) == 0;
 }
 
-bool pmpaddr_csr_t::subset_match(reg_t addr, reg_t len) const noexcept {
+bool base_pmpaddr_csr_t::subset_match(reg_t addr, reg_t len) const noexcept {
+  if (proc->extension_enabled_const(EXT_SSPMPEN) && (pmpidx >= proc->n_pmp)) {
+    if (!((state->spmpen->read() >> (pmpidx - proc->n_pmp)) & 1))
+      return false;
+  }
+
   if ((addr | len) & (len - 1))
     abort();
   reg_t base = tor_base_paddr();
@@ -180,6 +153,52 @@ bool pmpaddr_csr_t::subset_match(reg_t addr, reg_t len) const noexcept {
   bool napot_homogeneous = mask_homogeneous || ((addr ^ tor) / len) != 0;
 
   return !(is_tor ? tor_homogeneous : napot_homogeneous);
+}
+
+pmpaddr_csr_t::pmpaddr_csr_t(processor_t* const proc, const reg_t addr, const size_t idx):
+  base_pmpaddr_csr_t(proc, addr, idx) {
+}
+
+void pmpaddr_csr_t::verify_permissions(insn_t insn, bool write) const {
+  csr_t::verify_permissions(insn, write);
+  // If n_pmp is zero, that means pmp is not implemented hence raise
+  // trap if it tries to access the csr. I would prefer to implement
+  // this by not instantiating any base_pmpaddr_csr_t for these regs, but
+  // n_pmp can change after reset() is run.
+  if (proc->n_pmp == 0)
+    throw trap_illegal_instruction(insn.bits());
+}
+
+reg_t pmpaddr_csr_t::read() const noexcept {
+  if (pmpidx >= proc->n_pmp)
+    return 0;
+
+  if ((cfg & PMP_A) >= PMP_NAPOT)
+    return val | (~proc->pmp_tor_mask() >> 1);
+  return val & proc->pmp_tor_mask();
+}
+
+bool pmpaddr_csr_t::unlogged_write(const reg_t val) noexcept {
+  // If no PMPs are configured, disallow access to all. Otherwise,
+  // allow access to all, but unimplemented ones are hardwired to
+  // zero. Note that n_pmp can change after reset(); otherwise I would
+  // implement this in state_t::reset() by instantiating the correct
+  // number of base_pmpaddr_csr_t.
+  if (proc->n_pmp == 0)
+    return false;
+
+  if (pmpidx >= proc->n_pmp)
+    return true;
+
+  const bool lock_bypass = state->mseccfg->get_rlb();
+  const bool locked = !lock_bypass && (cfg & PMP_L);
+
+  if (pmpidx >= proc->n_pmp || locked || next_locked_and_tor())
+    return false;
+
+  this->val = val & ((reg_t(1) << (proc->paddr_bits() - PMP_SHIFT)) - 1);
+  proc->get_mmu()->flush_tlb();
+  return true;
 }
 
 bool pmpaddr_csr_t::access_ok(access_type type, reg_t mode, bool hlvx) const noexcept {
@@ -286,6 +305,132 @@ bool pmpcfg_csr_t::unlogged_write(const reg_t val) noexcept {
   return write_success;
 }
 
+mpmpdeleg_csr_t::mpmpdeleg_csr_t(processor_t* const proc, const reg_t addr, const reg_t mask, const reg_t init):
+  masked_csr_t(proc, addr, mask, init) {
+}
+
+bool mpmpdeleg_csr_t::unlogged_write(const reg_t val) noexcept {
+  int max_locked_pmp_index = -1;
+  for(reg_t i = 0; i < proc->n_pmp; ++i) {
+    if (state->pmpaddr[i]->is_locked())
+      max_locked_pmp_index = i;
+  }
+
+  reg_t new_val = val & MPMPDELEG_PMPNUM;
+  if (new_val > state->max_pmp)
+    new_val = state->max_pmp;
+
+  bool write_success = false;
+  if (max_locked_pmp_index < (int)new_val) {
+    for (size_t i = 0; i < proc->n_pmp; ++i)
+      state->csrmap.erase(CSR_PMPADDR0 + i);
+
+    proc->n_pmp = new_val;
+    for (size_t i = 0; i < proc->n_pmp; ++i) {
+      state->add_csr(CSR_PMPADDR0 + i, state->pmpaddr[i] = std::make_shared<pmpaddr_csr_t>(proc, CSR_PMPADDR0 + i, i));
+    }
+    proc->set_spmp_addr_entry();
+    write_success = masked_csr_t::unlogged_write(new_val);
+  }
+
+  return write_success;
+}
+
+spmpaddr_csr_t::spmpaddr_csr_t(processor_t* const proc, const reg_t addr):
+  base_pmpaddr_csr_t(proc, addr, addr) {
+}
+
+reg_t spmpaddr_csr_t::read() const noexcept {
+  if ((cfg & PMP_A) >= PMP_NAPOT)
+    return val | (~proc->pmp_tor_mask() >> 1);
+  return val & proc->pmp_tor_mask();
+}
+
+bool spmpaddr_csr_t::unlogged_write(const reg_t val) noexcept {
+  if ((state->prv != PRV_M && (cfg & PMP_L)) || next_locked_and_tor())
+    return false;
+
+  this->val = val & ((reg_t(1) << (proc->paddr_bits() - PMP_SHIFT)) - 1);
+  proc->get_mmu()->flush_tlb();
+  return true;
+}
+
+bool spmpaddr_csr_t::access_ok(access_type type, reg_t mode, bool) const noexcept {
+  const bool cfgx = cfg & PMP_X;
+  const bool cfgw = cfg & PMP_W;
+  const bool cfgr = cfg & PMP_R;
+  const bool cfgu = cfg & SPMP_U;
+  const bool cfgs = cfg & SPMP_SHARED;
+
+  const bool prvs = mode == PRV_S;
+  const bool prvu = mode == PRV_U;
+
+  const bool typer = type == LOAD;
+  const bool typex = type == FETCH;
+  const bool typew = type == STORE;
+
+  const bool sum = STATE.sstatus->read() & SSTATUS_SUM;
+
+  const bool reserved = !cfgr && cfgw;
+  const bool deny = !cfgs && ((cfgu && prvs && !sum) || (!cfgu && prvu));
+
+  bool enforce_no_x(false), share_read_only(false), share_exec_only(false);
+  if (cfgu) {
+    if (!cfgs) {
+      if (prvs && sum) enforce_no_x = true;
+    } else if (cfgr && cfgw) {
+      if (cfgx) share_exec_only = true;
+      else share_read_only = true;
+    }
+  }
+
+  const bool normal_rwx = (typer && cfgr && !share_exec_only) ||
+                          (typew && cfgw && !share_read_only && !share_exec_only) ||
+                          (typex && cfgx && !share_read_only && !enforce_no_x);
+
+  return !reserved && !deny && normal_rwx;
+}
+
+spmpcfg_csr_t::spmpcfg_csr_t(processor_t* const proc, const reg_t addr, const reg_t mask, const reg_t init):
+  masked_csr_t(proc, addr, mask, init) {
+}
+
+reg_t spmpcfg_csr_t::read() const noexcept {
+  const size_t idx = proc->n_pmp + address;
+  if (idx >= state->max_pmp) return 0;
+  else return masked_csr_t::read();
+}
+
+bool spmpcfg_csr_t::unlogged_write(const reg_t val) noexcept {
+  const size_t idx = proc->n_pmp + address;
+  if (idx >= state->max_pmp) return false;
+
+  const bool locked = (state->pmpaddr[idx]->cfg & PMP_L);
+
+  bool write_success = false;
+  if (!locked) {
+    state->pmpaddr[idx]->cfg = val;
+    write_success = masked_csr_t::unlogged_write(val);
+  }
+  proc->get_mmu()->flush_tlb();
+
+  return write_success;
+}
+
+spmpen_csr_t::spmpen_csr_t(processor_t* const proc, const reg_t addr, const reg_t init):
+  basic_csr_t(proc, addr, init) {
+}
+
+bool spmpen_csr_t::unlogged_write(const reg_t val) noexcept {
+  reg_t write_val = 0;
+  for (reg_t i = proc->n_pmp-1; i < state->max_pmp; ++i) {
+    if (!state->pmpaddr[i]->is_locked() && ((val >> i) & 1))
+      write_val |= reg_t(1) << i;
+  }
+
+  return basic_csr_t::unlogged_write(write_val);
+}
+
 // implement class mseccfg_csr_t
 mseccfg_csr_t::mseccfg_csr_t(processor_t* const proc, const reg_t addr):
     basic_csr_t(proc, addr, 0) {
@@ -326,7 +471,7 @@ bool mseccfg_csr_t::unlogged_write(const reg_t val) noexcept {
   if (proc->n_pmp != 0) {
     // pmpcfg.L is 1 in any rule or entry (including disabled entries)
     const bool pmplock_recorded = std::any_of(state->pmpaddr, state->pmpaddr + proc->n_pmp,
-        [](const pmpaddr_csr_t_p & c) { return c->is_locked(); } );
+        [](const base_pmpaddr_csr_t_p & c) { return c->is_locked(); } );
 
     // When RLB is 0 and pmplock_recorded, RLB is locked to 0.
     // Otherwise set the RLB bit according val
@@ -445,10 +590,11 @@ reg_t base_status_csr_t::compute_sstatus_write_mask() const noexcept {
   const bool has_vs = proc->any_vector_extensions();
   return 0
     | (proc->extension_enabled('S') ? (SSTATUS_SIE | SSTATUS_SPIE | SSTATUS_SPP) : 0)
-    | (has_page ? (SSTATUS_SUM | SSTATUS_MXR) : 0)
+    | (has_page || proc->extension_enabled_const(EXT_SSPMP)? (SSTATUS_SUM | SSTATUS_MXR) : 0)
     | (has_fs ? SSTATUS_FS : 0)
     | (proc->any_custom_extensions() ? SSTATUS_XS : 0)
     | (has_vs ? SSTATUS_VS : 0)
+    | (proc->extension_enabled(EXT_ZVTBASE) ? SSTATUS_MS : 0)
     | (proc->extension_enabled('S') && proc->extension_enabled(EXT_ZICFILP) ? SSTATUS_SPELP : 0)
     | (proc->extension_enabled(EXT_SSDBLTRP) ? SSTATUS_SDT : 0)
     ;
@@ -462,6 +608,7 @@ reg_t base_status_csr_t::adjust_sd(const reg_t val) const noexcept {
   const reg_t sd_bit = proc->get_const_xlen() == 64 ? SSTATUS64_SD : SSTATUS32_SD;
   if (((val & SSTATUS_FS) == SSTATUS_FS) ||
       ((val & SSTATUS_VS) == SSTATUS_VS) ||
+      ((val & SSTATUS_MS) == SSTATUS_MS) ||
       ((val & SSTATUS_XS) == SSTATUS_XS)) {
     return val | sd_bit;
   }
@@ -497,7 +644,7 @@ bool vsstatus_csr_t::unlogged_write(const reg_t val) noexcept {
   const reg_t adj_write_mask = sstatus_write_mask & ~(hDTE ? 0 : SSTATUS_SDT);
   reg_t newval = (this->val & ~adj_write_mask) | (val & adj_write_mask);
 
-  newval = (newval & SSTATUS_SDT) ? (newval & ~SSTATUS_SIE) : newval;
+  newval = hDTE && (newval & SSTATUS_SDT) ? (newval & ~SSTATUS_SIE) : newval;
 
   if (state->v) maybe_flush_tlb(newval);
   this->val = adjust_sd(newval);
@@ -521,7 +668,7 @@ bool sstatus_proxy_csr_t::unlogged_write(const reg_t val) noexcept {
   const reg_t adj_write_mask = sstatus_write_mask & ~(mDTE ? 0 : SSTATUS_SDT);
   reg_t new_mstatus = (mstatus->read() & ~adj_write_mask) | (val & adj_write_mask);
 
-  new_mstatus = (new_mstatus & SSTATUS_SDT) ? (new_mstatus & ~SSTATUS_SIE) : new_mstatus;
+  new_mstatus = mDTE && (new_mstatus & SSTATUS_SDT) ? (new_mstatus & ~SSTATUS_SIE) : new_mstatus;
 
   // On RV32 this will only log the low 32 bits, so make sure we're
   // not modifying anything in the upper 32 bits.
@@ -750,6 +897,8 @@ bool misa_csr_t::unlogged_write(const reg_t val) noexcept {
   proc->set_extension_enable(EXT_ZVFHMIN, new_v && proc->get_isa().get_zvf());
   proc->set_extension_enable(EXT_ZAAMO, (new_misa & (1L << ('A' - 'A'))) || !proc->get_isa().extension_enabled('A'));
   proc->set_extension_enable(EXT_ZALRSC, (new_misa & (1L << ('A' - 'A'))) || !proc->get_isa().extension_enabled('A'));
+  proc->set_extension_enable(EXT_ZABHA, (new_misa & (1L << ('A' - 'A'))) || !proc->get_isa().extension_enabled('A'));
+  proc->set_extension_enable(EXT_ZACAS, (new_misa & (1L << ('A' - 'A'))) || !proc->get_isa().extension_enabled('A'));
   proc->set_extension_enable(EXT_ZBA, (new_misa & (1L << ('B' - 'A'))) || !proc->get_isa().extension_enabled('B'));
   proc->set_extension_enable(EXT_ZBB, (new_misa & (1L << ('B' - 'A'))) || !proc->get_isa().extension_enabled('B'));
   proc->set_extension_enable(EXT_ZBS, (new_misa & (1L << ('B' - 'A'))) || !proc->get_isa().extension_enabled('B'));
@@ -1002,8 +1151,10 @@ bool medeleg_csr_t::unlogged_write(const reg_t val) noexcept {
     | (1 << CAUSE_SUPERVISOR_ECALL)
     | (proc->has_mmu() ? mmu_exceptions : 0)
     | (proc->extension_enabled('H') ? hypervisor_exceptions : 0)
-    | (1 << CAUSE_SOFTWARE_CHECK_FAULT)
-    | (1 << CAUSE_HARDWARE_ERROR_FAULT)
+    | ((proc->extension_enabled(EXT_ZICFISS) || proc->extension_enabled(EXT_ZICFILP))?
+        (1 << CAUSE_SOFTWARE_CHECK_FAULT) : 0)
+    | (proc->extension_enabled(EXT_ZICNTR)?
+        (1 << CAUSE_HARDWARE_ERROR_FAULT) : 0)
     ;
   return basic_csr_t::unlogged_write(val & mask);
 }
@@ -1607,12 +1758,13 @@ vxsat_csr_t::vxsat_csr_t(processor_t* const proc, const reg_t addr):
 }
 
 void vxsat_csr_t::verify_permissions(insn_t insn, bool write) const {
-  require(proc->any_vector_extensions() && STATE.sstatus->enabled(SSTATUS_VS));
+  require(!proc->any_vector_extensions() || STATE.sstatus->enabled(SSTATUS_VS));
   masked_csr_t::verify_permissions(insn, write);
 }
 
 bool vxsat_csr_t::unlogged_write(const reg_t val) noexcept {
-  STATE.sstatus->dirty(SSTATUS_VS);
+  if (proc->any_vector_extensions())
+    STATE.sstatus->dirty(SSTATUS_VS);
   return masked_csr_t::unlogged_write(val);
 }
 
@@ -2053,15 +2205,32 @@ bool hstatus_csr_t::unlogged_write(const reg_t val) noexcept {
     | HSTATUS_VTSR | HSTATUS_VTW
     | (proc->has_mmu() ? HSTATUS_VTVM : 0)
     | (proc->extension_enabled(EXT_SSNPM) ? HSTATUS_HUPMM : 0)
+    | (proc->extension_enabled_const(EXT_SSAIA) ? HSTATUS_VGEIN : 0)
     | HSTATUS_HU | HSTATUS_SPVP | HSTATUS_SPV | HSTATUS_GVA;
 
   const reg_t pmm_reserved = 1; // Reserved value of mseccfg.PMM
   reg_t pmm = get_field(val, HSTATUS_HUPMM);
   const reg_t adjusted_val = set_field(val, HSTATUS_HUPMM, pmm != pmm_reserved ? pmm : 0);
 
-  const reg_t new_hstatus = (read() & ~mask) | (adjusted_val & mask);
+  reg_t new_hstatus = (read() & ~mask) | (adjusted_val & mask);
   if (get_field(new_hstatus, HSTATUS_HUPMM) != get_field(read(), HSTATUS_HUPMM))
     proc->get_mmu()->flush_tlb();
+
+  // VGEIN is WLRL
+  if (proc->extension_enabled_const(EXT_SSAIA)) {
+    reg_t old_vgein = get_field(read(), HSTATUS_VGEIN);
+    reg_t new_vgein = get_field((reg_t)val, HSTATUS_VGEIN);
+    if (new_vgein && !proc->imsic->vgein_valid(new_vgein)) {
+      new_vgein = old_vgein;
+    }
+    new_hstatus = set_field(new_hstatus, HSTATUS_VGEIN, new_vgein);
+    // update_mip() needs the new VGEIN, so hstatus must be updated first
+    bool ret =  basic_csr_t::unlogged_write(new_hstatus);
+    // if vgein = 0, HS controls VSEIP; otherwise IMSIC controls it
+    if (new_vgein && new_vgein != old_vgein)
+      proc->imsic->vs[new_vgein]->update_mip();
+    return ret;
+  }
   return basic_csr_t::unlogged_write(new_hstatus);
 }
 
@@ -2154,7 +2323,11 @@ void nonvirtual_stopi_csr_t::verify_permissions(insn_t insn, bool write) const {
 }
 
 reg_t nonvirtual_stopi_csr_t::read() const noexcept {
-  reg_t enabled_interrupts = state->nonvirtual_sip->read() & state->nonvirtual_sie->read() & ~state->hideleg->read();
+  reg_t enabled_interrupts = state->nonvirtual_sip->read() & state->nonvirtual_sie->read();
+  // include hypervisor interrupts for HS stopi
+  enabled_interrupts |= state->hip->read() & state->hie->read();
+  // mask out delegated interrupts
+  enabled_interrupts &= ~state->hideleg->read();
   if (!enabled_interrupts)
     return 0; // no enabled pending interrupt to S-mode
 
@@ -2259,4 +2432,182 @@ void aia_csr_t::verify_permissions(insn_t insn, bool write) const {
   }
 
   basic_csr_t::verify_permissions(insn, write);
+}
+
+hgeip_csr_t::hgeip_csr_t(processor_t* const proc, const reg_t addr) : csr_t(proc, addr) {
+}
+
+reg_t hgeip_csr_t::read() const noexcept {
+  // scan through all VGEINs
+  reg_t v = 0;
+  for (auto &i: proc->imsic->vs) {
+    if (i.second->delivery() && i.second->topei())
+      v |= reg_t(1) << i.first;
+  }
+  return v;
+}
+
+bool hgeip_csr_t::unlogged_write(const reg_t UNUSED val) noexcept {
+  // read-only register
+  return false;
+}
+
+hgeie_csr_t::hgeie_csr_t(processor_t* const proc, const reg_t addr, const reg_t geilen) : masked_csr_t(proc, addr, ((reg_t(1) << geilen) - 1) << 1, 0) {
+}
+
+bool hgeie_csr_t::unlogged_write(const reg_t val) noexcept {
+  bool sgeip = val & proc->get_state()->hgeip->read();
+  // update mip.SGEIP if the hypervisor traps guest SEIP to itself
+  state->mip->backdoor_write_with_mask(MIP_SGEIP, sgeip ? MIP_SGEIP : 0);
+  return masked_csr_t::unlogged_write(val);
+}
+
+aia_ireg_proxy_csr_t::aia_ireg_proxy_csr_t(processor_t* const proc, const reg_t addr, csr_t_p iselect) : csr_t(proc, addr), iselect(iselect), vs(false), ireg_map(nullptr) {
+  switch (address) {
+    case CSR_MIREG: case CSR_SIREG:
+      ireg_map = proc->imsic->register_iprio(proc, address);
+      break;
+    case CSR_VSIREG:
+      // Virtualized ireg (vsireg) does not have a ireg_map because it changes based on hstatus.vgein
+      vs = true;
+      break;
+    default:
+      // Unexpected *ireg address
+      assert(false);
+  }
+}
+
+csr_t_p aia_ireg_proxy_csr_t::get_reg() const noexcept {
+  reg_t reg = iselect->read();
+  if (vs) {
+    // vsireg - look up by vgein
+    reg_t vgein = get_field(state->hstatus->read(), HSTATUS_VGEIN);
+    return vgein ? proc->imsic->get_vs_reg(vgein, reg) : nullptr;
+  }
+  // !vsireg
+  return ireg_map->count(reg) ? (*ireg_map)[reg] : nullptr;
+}
+
+reg_t aia_ireg_proxy_csr_t::read() const noexcept {
+  csr_t_p reg = get_reg();
+  return reg ? reg->read() : 0;
+}
+
+void aia_ireg_proxy_csr_t::verify_permissions(insn_t insn, bool write) const {
+  reg_t isel = iselect->read();
+  // skip verfy_permissions chaining on a VS reg because the address is remapped
+  if (!vs) {
+    // If the hart has an IMSIC, then when bit 9 of mvien is one, attempts from S-mode to explicitly
+    // access the supervisor-level interrupt file raise an illegal instruction exception.
+    if (state->prv < PRV_M && (state->mvien->read() & MIP_SEIP) && isel >= SISELECT_IMSIC && isel <= SISELECT_IMSIC_TOP)
+      throw trap_illegal_instruction(insn.bits());
+    csr_t::verify_permissions(insn, write);
+  }
+  if (get_reg() == nullptr) {
+    if (state->v)
+      throw trap_virtual_instruction(insn.bits());
+    else
+      throw trap_illegal_instruction(insn.bits());
+  }
+  if (proc->extension_enabled(EXT_SMSTATEEN)) {
+    // if iselect >= IMSIC and xSTATEEN_IMSIC not set
+    if (!state->v && state->prv < PRV_M && isel >= SISELECT_IMSIC && isel <= SISELECT_IMSIC_TOP && !(state->mstateen[0]->read() & MSTATEEN0_IMSIC))
+      throw trap_illegal_instruction(insn.bits());
+    if (state->v && isel >= VSISELECT_IMSIC && isel <= VSISELECT_IMSIC_TOP && !(state->hstateen[0]->read() & HSTATEEN0_IMSIC))
+      throw trap_virtual_instruction(insn.bits());
+  }
+  // if VS & invalid VGEIN
+  if (vs && !get_reg()) {
+    if (state->v)
+      throw trap_virtual_instruction(insn.bits());
+    else
+      throw trap_illegal_instruction(insn.bits());
+  }
+}
+
+bool aia_ireg_proxy_csr_t::unlogged_write(const reg_t val) noexcept {
+  csr_t_p reg = get_reg();
+  if (!reg)
+    return false;
+  reg->write(val);
+  return true;
+}
+
+csrmap_t_p aia_ireg_proxy_csr_t::get_regmap(reg_t vgein) {
+  if (!vs)
+    return ireg_map;
+  return proc->imsic->get_vs_regmap(vgein ? vgein : get_field(state->hstatus->read(), HSTATUS_VGEIN));
+}
+
+topei_csr_t::topei_csr_t(processor_t* const proc, const reg_t addr, imsic_file_t_p const imsic) : csr_t(proc, addr), imsic(imsic) {
+}
+
+imsic_file_t_p topei_csr_t::get_imsic() const noexcept {
+  // non-virtualized registers have pointers to IMSIC
+  if (imsic)
+    return imsic;
+
+  // Virtualized IMSIC depends on hstatus.vgein
+  reg_t vgein = get_field(state->hstatus->read(), HSTATUS_VGEIN);
+  if (!vgein || !proc->imsic->vgein_valid(vgein))
+    return nullptr;
+  return proc->imsic->vs[vgein];
+}
+
+reg_t topei_csr_t::read() const noexcept {
+  imsic_file_t_p p = get_imsic();
+  if (!p)
+    return 0;
+
+  reg_t iid = p->topei();
+  reg_t v = 0;
+  v = set_field(v, IMSIC_TOPI_IPRIO, iid);
+  v = set_field(v, IMSIC_TOPI_IID, iid);
+  return v;
+}
+
+bool topei_csr_t::unlogged_write(const reg_t UNUSED val) noexcept {
+  imsic_file_t_p p = get_imsic();
+  if (!p)
+    return false;
+  p->claimei(p->topei());
+  return true;
+}
+
+void nonvirtual_stopei_csr_t::verify_permissions(insn_t insn, bool write) const {
+  if (proc->extension_enabled(EXT_SMSTATEEN)) {
+    if ((state->prv < PRV_M) && !(state->mstateen[0]->read() & MSTATEEN0_IMSIC))
+      throw trap_illegal_instruction(insn.bits());
+
+    if (state->v && !(state->hstateen[0]->read() & HSTATEEN0_IMSIC))
+      throw trap_virtual_instruction(insn.bits());
+  }
+
+  // If the hart has an IMSIC, then when bit 9 of mvien is one, attempts from S-mode to explicitly
+  // access the supervisor-level interrupt file raise an illegal instruction exception.
+  if (state->prv < PRV_M && (state->mvien->read() & MIP_SEIP))
+    throw trap_illegal_instruction(insn.bits());
+
+  csr_t::verify_permissions(insn, write);
+}
+
+void vstopei_csr_t::verify_permissions(insn_t insn, bool write) const {
+  if (proc->extension_enabled(EXT_SMSTATEEN)) {
+    if ((state->prv < PRV_M) && !(state->mstateen[0]->read() & MSTATEEN0_IMSIC))
+      throw trap_illegal_instruction(insn.bits());
+
+    if (state->v && !(state->hstateen[0]->read() & HSTATEEN0_IMSIC))
+      throw trap_virtual_instruction(insn.bits());
+  }
+
+  csr_t::verify_permissions(insn, write);
+
+  // VGEIN must be valid
+  reg_t vgein = get_field(state->hstatus->read(), HSTATUS_VGEIN);
+  if (!vgein || !proc->imsic->vgein_valid(vgein)) {
+    if (state->v)
+      throw trap_virtual_instruction(insn.bits());
+    else
+      throw trap_illegal_instruction(insn.bits());
+  }
 }
