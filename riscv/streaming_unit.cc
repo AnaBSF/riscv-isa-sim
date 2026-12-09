@@ -267,8 +267,8 @@ bool streamRegister_t<T>::tryGenerateAddress(size_t &address) {
                 dimensions.at(j).setEndOfDimension(true);
             canGenerateAddress = false;
         }
-        if (i == vecCfgDim && isDimensionFullyDone(dimensions.begin() + i, dimensions.end())){
-            canGenerateAddress =  false;
+        if (i == vecCfgDim && isDimensionFullyDone(dimensions.begin() + i, dimensions.end())) {
+            canGenerateAddress = false;
             break;
         }
     }
@@ -340,18 +340,14 @@ void streamRegister_t<T>::updateIteration() {
                     // std::cout << "dim " << i + 1 << ": Resetting dim " << target + 1 << std::endl;
                     dimensions.at(target).resetIterValues();
                 }
-            }
-            // If dynamic modifiers exist, we also need to apply them before the first iteration of the target dimension.
-            /*auto currentDynaminModifierIters = dynamicModifiers.equal_range(i);
-            for (auto it = currentDynaminModifierIters.first; it != currentDynaminModifierIters.second; ++it) {
-                int target = it->second.getTargetDim();
-                dimensions.at(target).resetIterValues();
-                if (registerN == 3) {
-                    std::cout << "u" << registerN << "   Dim "<< i+1 << " ended: Applying dynamic modifier to dim " << target << std::endl;
+                auto currentDynaminModifierIters = dynamicModifiers.equal_range(i);
+                for (auto it = currentDynaminModifierIters.first; it != currentDynaminModifierIters.second; ++it) {
+                    int target = it->second.getTargetDim();
+                    dimensions.at(target).resetIterValues();
+                    it->second.modDimension(dimensions, elementWidth);
                 }
-                it->second.modDimension(dimensions, elementWidth);
-            }*/
-
+            }
+            
             // Reset EOD flag of current dimension if iteration was successful
             currDim.setEndOfDimension(false);
 
@@ -368,7 +364,7 @@ void streamRegister_t<T>::updateIteration() {
             // Unflag scatter dynamic modifiers of upper dimension
             // setSGModsNotApplied(i+1);
 
-            if (validIter) {
+            if (validIter && !nextDim.isEndOfDimension()) {
                 // Apply static modifiers associated with upper dimension to target dimensions
                 auto upperModifierIters = staticModifiers.equal_range(i - 1);
                 for (auto it = upperModifierIters.first; it != upperModifierIters.second; ++it) {
@@ -379,12 +375,6 @@ void streamRegister_t<T>::updateIteration() {
                 // Apply dynamic modifiers associated with upper dimension to target dimensions
                 auto upperDynamicModifierIters = dynamicModifiers.equal_range(i - 1);
                 for (auto it = upperDynamicModifierIters.first; it != upperDynamicModifierIters.second; ++it) {
-                    int target = it->second.getTargetDim();
-                    /*if (registerN == 3) {
-                        std::cout << "u" << registerN << ": Applying dynamic modifier to dim " << target << std::endl;
-                    }*/
-                    if (nextDim.isLastIteration())
-                        nextDim.resetIterValues();
                     it->second.modDimension(dimensions, elementWidth);
                 }
             }
@@ -414,46 +404,55 @@ void streamRegister_t<T>::updateAsLoad() {
     size_t max = mode == RegisterMode::Vector ? vLen : 1;
 
     // std::cout << "u" << registerN << ": Loading values." << std::endl;
-    int g = 0;
-    //do {
-        //std::cout << "u" << registerN << ": Loading values. > " << g++ << std::endl;
-        while (eCount < max && tryGenerateAddress(offset)) {
-            auto value = [this](auto address) -> ElementsType {
-                if constexpr (std::is_same_v<ElementsType, std::uint8_t>)
-                    return readAS<ElementsType>(gMMU(su->p).template load<std::uint8_t>(address));
-                else if constexpr (std::is_same_v<ElementsType, std::uint16_t>)
-                    return readAS<ElementsType>(gMMU(su->p).template load<std::uint16_t>(address));
-                else if constexpr (std::is_same_v<ElementsType, std::uint32_t>)
-                    return readAS<ElementsType>(gMMU(su->p).template load<std::uint32_t>(address));
-                else
-                    return readAS<ElementsType>(gMMU(su->p).template load<std::uint64_t>(address));
-            }(offset);
 
-            // elements.push_back(value);
-            /*if (registerN == 3 || registerN == 4)
-                std::cout << "u" << registerN << "   Loaded Value: " << readAS<double>(value) << std::endl;*/
-            elements.at(eCount) = value;
-            /*if (registerN==3)
-                std::cout << "u" << registerN << "    Loaded Value: " << readAS<double>(value) << std::endl;*/
-            ++validElements;
-            for (size_t i = 0; i < dimensions.size(); i++)
-                setSGModsNotApplied(i);
-            if (tryGenerateAddress(offset) && ++eCount < max) {
-                updateIteration(); // reset EOD flags and iterate stream
-            } else {
-                break;
-            }
+    auto &file = su->vectorOutputFiles.at(registerN);
+    // do {
+    // std::cout << "u" << registerN << ": Loading values. > " << g++ << std::endl;
+    while (eCount < max && tryGenerateAddress(offset)) {
+        auto value = [this](auto address) -> ElementsType {
+            if constexpr (std::is_same_v<ElementsType, std::uint8_t>)
+                return readAS<ElementsType>(gMMU(su->p).template load<std::uint8_t>(address));
+            else if constexpr (std::is_same_v<ElementsType, std::uint16_t>)
+                return readAS<ElementsType>(gMMU(su->p).template load<std::uint16_t>(address));
+            else if constexpr (std::is_same_v<ElementsType, std::uint32_t>)
+                return readAS<ElementsType>(gMMU(su->p).template load<std::uint32_t>(address));
+            else
+                return readAS<ElementsType>(gMMU(su->p).template load<std::uint64_t>(address));
+        }(offset);
+
+        // elements.push_back(value);
+        /*if (registerN == 3 || registerN == 4)
+            std::cout << "u" << registerN << "   Loaded Value: " << readAS<double>(value) << std::endl;*/
+        elements.at(eCount) = value;
+        /*if (registerN==3)
+            std::cout << "u" << registerN << "    Loaded Value: " << readAS<double>(value) << std::endl;*/
+        ++validElements;
+
+        // Format and write the raw bit pattern in Hexadecimal
+        file << std::hex << std::uppercase << std::setfill('0')
+             << std::setw(sizeof(ElementsType) * 2)
+             << (sizeof(ElementsType) == 1 ? static_cast<int>(value) : value)
+             << std::dec // Restore stream to decimal mode for future writes
+             << std::endl;
+
+        for (size_t i = 0; i < dimensions.size(); i++)
+            setSGModsNotApplied(i);
+        if (tryGenerateAddress(offset) && ++eCount < max) {
+            updateIteration(); // reset EOD flags and iterate stream
+        } else {
+            break;
         }
-        su->updateEODTable(registerN); // save current state of the stream so that branches can catch EOD flags
-        // std::cout << "eCount: " << eCount << std::endl;
-        // std::cout << "vLen: " << vLen << std::endl;
-        // if (eCount < max) {    // iteration is already updated when register is full
-        updateIteration(); // reset EOD flags and iterate stream
-        /*for (size_t i = 0; i < dimensions.size() - 1; i++)
-            setDynamicModsNotApplied(i, true);*/
-        /*for (size_t i = 0; i < dimensions.size(); i++)
-            setSGModsNotApplied(i);*/
-        //}
+    }
+    su->updateEODTable(registerN); // save current state of the stream so that branches can catch EOD flags
+    // std::cout << "eCount: " << eCount << std::endl;
+    // std::cout << "vLen: " << vLen << std::endl;
+    // if (eCount < max) {    // iteration is already updated when register is full
+    updateIteration(); // reset EOD flags and iterate stream
+                       /*for (size_t i = 0; i < dimensions.size() - 1; i++)
+                           setDynamicModsNotApplied(i, true);*/
+                       /*for (size_t i = 0; i < dimensions.size(); i++)
+                           setSGModsNotApplied(i);*/
+                       //}
     //} while (validElements == 0 /*&& tryGenerateAddress(offset)*/);
 }
 
@@ -477,36 +476,49 @@ void streamRegister_t<T>::updateAsStore() {
         std::cout << v << " ";
     std::cout << std::endl;
     */
-    //do {
-        while (eCount < validElements && tryGenerateAddress(offset)) {
-            // auto value = elements.front();
-            // elements.erase(elements.begin());
-            // elements.pop_front(); //-- std::array
-            auto value = elements.at(eCount);
-            // std::cout << "\nStored Values: " << readAS<double>(value) << " ";
-            if constexpr (std::is_same_v<ElementsType, std::uint8_t>)
-                gMMU(su->p).template store<std::uint8_t>(offset, readAS<ElementsType>(value));
-            else if constexpr (std::is_same_v<ElementsType, std::uint16_t>)
-                gMMU(su->p).template store<std::uint16_t>(offset, readAS<ElementsType>(value));
-            else if constexpr (std::is_same_v<ElementsType, std::uint32_t>)
-                gMMU(su->p).template store<std::uint32_t>(offset, readAS<ElementsType>(value));
-            else
-                gMMU(su->p).template store<std::uint64_t>(offset, readAS<ElementsType>(value));
-            for (size_t i = 0; i < dimensions.size(); i++)
-                setSGModsNotApplied(i);
-            ++eCount;
-            if (tryGenerateAddress(offset) && eCount < validElements) {
-                updateIteration(); // reset EOD flags and iterate stream
-                //++eCount;
-            } else
-                break;
-        }
-        // std::cout << std::endl;
-        // std::cout << "UPDATING EODTABLE" <<std::endl;
-        su->updateEODTable(registerN); // save current state of the stream so that branches can catch EOD flags
-                                       // if (eCount < validElements)       // iteration is already updated when register is full
-        updateIteration();             // reset EOD flags and iterate stream
-        // elements.clear();
+    // do {
+
+    auto &file = su->vectorOutputFiles.at(registerN);
+
+    while (eCount < validElements && tryGenerateAddress(offset)) {
+        // auto value = elements.front();
+        // elements.erase(elements.begin());
+        // elements.pop_front(); //-- std::array
+        auto value = elements.at(eCount);
+        // std::cout << "\nStored Values: " << readAS<double>(value) << " ";
+        if constexpr (std::is_same_v<ElementsType, std::uint8_t>)
+            gMMU(su->p).template store<std::uint8_t>(offset, readAS<ElementsType>(value));
+        else if constexpr (std::is_same_v<ElementsType, std::uint16_t>)
+            gMMU(su->p).template store<std::uint16_t>(offset, readAS<ElementsType>(value));
+        else if constexpr (std::is_same_v<ElementsType, std::uint32_t>)
+            gMMU(su->p).template store<std::uint32_t>(offset, readAS<ElementsType>(value));
+        else
+            gMMU(su->p).template store<std::uint64_t>(offset, readAS<ElementsType>(value));
+
+        for (size_t i = 0; i < dimensions.size(); i++)
+            setSGModsNotApplied(i);
+
+        ++eCount;
+
+        // Format and write the raw bit pattern in Hexadecimal
+        file << std::hex << std::uppercase << std::setfill('0')
+             << std::setw(sizeof(ElementsType) * 2)
+             << (sizeof(ElementsType) == 1 ? static_cast<int>(value) : value)
+             << std::dec // Restore stream to decimal mode for future writes
+             << std::endl;
+
+        if (tryGenerateAddress(offset) && eCount < validElements) {
+            updateIteration(); // reset EOD flags and iterate stream
+            //++eCount;
+        } else
+            break;
+    }
+    // std::cout << std::endl;
+    // std::cout << "UPDATING EODTABLE" <<std::endl;
+    su->updateEODTable(registerN); // save current state of the stream so that branches can catch EOD flags
+                                   // if (eCount < validElements)       // iteration is already updated when register is full
+    updateIteration();             // reset EOD flags and iterate stream
+                                   // elements.clear();
     //} while (eCount == 0 /*&& tryGenerateAddress(offset)*/);
 }
 
@@ -523,7 +535,6 @@ void predRegister_t::setPredMode(const PredicateMode pm) {
 }
 
 void streamingUnit_t::updateEODTable(const size_t stream) {
-    int r = 0, d = 0;
     std::visit([&](const auto reg) {
         int d = 0;
         for (const auto dim : reg.dimensions) {

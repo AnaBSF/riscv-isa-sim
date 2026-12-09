@@ -177,7 +177,7 @@ struct streamingUnit_t {
     /* There are 2 types at play when implementing the UVE specification. A storage
     type, which is how values get stored, and a computation type, the type a value
     should have when doing computations. Using a variant allows us to have almost
-    full type-safety when storing/retriving values, including how many elements can
+    full type-safety when storing/retrieving values, including how many elements can
     be contained in a register at a given moment. During computations, we might need
     a raw cast to a signed or floating-point value.  */
     using RegisterType = std::variant<StreamReg8, StreamReg16, StreamReg32, StreamReg64>;
@@ -187,8 +187,15 @@ struct streamingUnit_t {
     std::array<RegisterType, registerCount> registers;
     std::array<predRegister_t, predRegCount> predicates;
 
-    streamingUnit_t() {
+    std::array<std::ofstream, registerCount> vectorOutputFiles;
+
+    streamingUnit_t(const std::string &baseFolder = "./logs") {
         predicates.at(0).elements = std::vector<uint8_t>(predicates.at(0).vLen, 1);
+
+        for (size_t i = 0; i < registerCount; ++i) {
+            std::string path = baseFolder + "/stream_reg_" + std::to_string(i) + ".out";
+            vectorOutputFiles[i].open(path, std::ios::out | std::ios::binary);
+        }
     }
 
     template <typename T>

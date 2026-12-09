@@ -1,16 +1,18 @@
 #ifndef HELPERS_HPP
 #define HELPERS_HPP
 
-//#include <bit> C++ 20 :(
+// #include <bit> C++ 20 :(
 #include <cassert>
 #include <cstdint>
-#include <cstring>  // Include the header for std::memcpy
+#include <cstring> // Include the header for std::memcpy
 #include <type_traits>
 
 #include <algorithm>
 #include <array>
 #include <cstddef> // size_t
 #include <deque>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <memory>
