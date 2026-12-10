@@ -4,6 +4,7 @@
 #include <iterator>
 #include <limits>
 
+#include "decode.h"
 #include "simif.h"
 #include "devices.h"
 #include "debug_module.h"
@@ -87,10 +88,20 @@ debug_module_t::debug_module_t(simif_t *sim, const debug_module_config_t &config
     exit(1);
   }
 
+  // The abstract command and program buffer sit below the data registers, above whereto
+  const unsigned max_progbufsize =
+    (debug_data_start - debug_abstract_size * 4 - (DEBUG_ROM_WHERETO + 4)) / 4 -
+    (config.support_impebreak ? 1 : 0);
+  if (config.progbufsize > max_progbufsize) {
+    fprintf(stderr, "dm-progsize must be at most %u (got %u)\n", max_progbufsize, config.progbufsize);
+    exit(1);
+  }
+
   dmdata.resize(config.datacount * dmdata_reg_size);
   program_buffer = new uint8_t[program_buffer_bytes];
 
   memset(debug_rom_flags, 0, sizeof(debug_rom_flags));
+  memset(debug_rom_saved_state, 0, sizeof(debug_rom_saved_state));
   memset(program_buffer, 0, program_buffer_bytes);
 
   if (config.support_impebreak) {
@@ -112,6 +123,7 @@ debug_module_t::debug_module_t(simif_t *sim, const debug_module_config_t &config
       region_descriptor{DEBUG_ROM_ENTRY, debug_rom_raw_len, debug_rom_raw},
       region_descriptor{DEBUG_ROM_WHERETO, sizeof(debug_rom_whereto), debug_rom_whereto},
       region_descriptor{DEBUG_ROM_FLAGS, sizeof(debug_rom_flags), debug_rom_flags},
+      region_descriptor{DEBUG_ROM_SAVED_STATE, sizeof(debug_rom_saved_state), debug_rom_saved_state},
       region_descriptor{debug_data_start, dmdata.size(), dmdata.data()},
       region_descriptor{debug_abstract_start, sizeof(debug_abstract), debug_abstract},
       region_descriptor{debug_progbuf_start, program_buffer_bytes, program_buffer},
@@ -141,18 +153,37 @@ void debug_module_t::reset()
   memset(&dmstatus, 0, sizeof(dmstatus));
   dmstatus.impebreak = config.support_impebreak;
   dmstatus.authenticated = !config.require_authentication;
-  dmstatus.version = 2;
+  dmstatus.version = 3; // Debug Spec 1.0
 
   memset(&abstractcs, 0, sizeof(abstractcs));
   abstractcs.datacount = config.datacount;
   abstractcs.progbufsize = config.progbufsize;
 
   memset(&abstractauto, 0, sizeof(abstractauto));
+  command = 0;
+  abstract_command_completed = false;
+  rti_remaining = 0;
+  memset(debug_rom_flags, 0, sizeof(debug_rom_flags));
+  for (auto& state : hart_state) {
+    // Preserve the hart's actual halted state and sticky reset history.
+    state.resumeack = false;
+    state.haltgroup = 0;
+  }
+
+  std::fill(dmdata.begin(), dmdata.end(), 0);
+  memset(program_buffer, 0, 4 * config.progbufsize); // keep the impebreak
+  memset(sbaddress, 0, sizeof(sbaddress));
+  memset(sbdata, 0, sizeof(sbdata));
+  sb_read_wait = 0;
+  sb_write_wait = 0;
+  hawindowsel = 0;
+  std::fill(hart_array_mask.begin(), hart_array_mask.end(), false);
 
   memset(&sbcs, 0, sizeof(sbcs));
   if (config.max_sba_data_width > 0) {
     sbcs.version = 1;
     sbcs.asize = sizeof(reg_t) * 8;
+    sbcs.sbaccess = 2;
   }
   if (config.max_sba_data_width >= 64)
     sbcs.access64 = true;
@@ -236,8 +267,13 @@ bool debug_module_t::store(reg_t addr, size_t len, const uint8_t* bytes)
   if (handle_range_store(addr, len, bytes, debug_progbuf_start, program_buffer_bytes, program_buffer))
     return true;
 
+  if (handle_range_store(addr, len, bytes, DEBUG_ROM_SAVED_STATE,
+                         sizeof(debug_rom_saved_state), debug_rom_saved_state))
+    return true;
+
   if (addr == DEBUG_ROM_HALTED) {
-    assert (len == 4);
+    if (len != 4 || id >= hart_state.size())
+      return false;
     if (!hart_state[id].halted) {
       hart_state[id].halted = true;
       if (hart_state[id].haltgroup) {
@@ -261,13 +297,15 @@ bool debug_module_t::store(reg_t addr, size_t len, const uint8_t* bytes)
   }
 
   if (addr == DEBUG_ROM_GOING) {
-    assert(len == 4);
+    if (len != 4 || id >= hart_state.size())
+      return false;
     debug_rom_flags[id] &= ~(1 << DEBUG_ROM_FLAG_GO);
     return true;
   }
 
   if (addr == DEBUG_ROM_RESUMING) {
-    assert (len == 4);
+    if (len != 4 || id >= hart_state.size())
+      return false;
     hart_state[id].halted = false;
     hart_state[id].resumeack = true;
     debug_rom_flags[id] &= ~(1 << DEBUG_ROM_FLAG_RESUME);
@@ -356,6 +394,23 @@ bool debug_module_t::sb_busy() const
   return sb_read_wait > 0 || sb_write_wait > 0;
 }
 
+bool debug_module_t::sb_register_present(unsigned address) const
+{
+  switch (address) {
+    case DM_SBADDRESS0: return sbcs.asize > 0;
+    case DM_SBADDRESS1: return sbcs.asize > 32;
+    case DM_SBADDRESS2: return sbcs.asize > 64;
+    case DM_SBADDRESS3: return sbcs.asize > 96;
+    case DM_SBDATA0:
+      return sbcs.access8 || sbcs.access16 || sbcs.access32 ||
+             sbcs.access64 || sbcs.access128;
+    case DM_SBDATA1: return sbcs.access64 || sbcs.access128;
+    case DM_SBDATA2:
+    case DM_SBDATA3: return sbcs.access128;
+    default: return true;
+  }
+}
+
 void debug_module_t::sb_read_start()
 {
   if (sb_busy() || sbcs.sbbusyerror) {
@@ -438,6 +493,23 @@ bool debug_module_t::dmi_read(unsigned address, uint32_t *value)
 {
   uint32_t result = 0;
   D(fprintf(stderr, "dmi_read(0x%x) -> ", address));
+  if (!dmcontrol.dmactive) {
+    *value = 0;
+    return true;
+  }
+  if (!dmstatus.authenticated) {
+    // Until the debugger authenticates, everything reads 0 except these fields.
+    if (address == DM_DMSTATUS) {
+      result = set_field(result, DM_DMSTATUS_AUTHBUSY, dmstatus.authbusy);
+      result = set_field(result, DM_DMSTATUS_VERSION, dmstatus.version);
+    } else if (address == DM_DMCONTROL) {
+      result = set_field(result, DM_DMCONTROL_DMACTIVE, dmcontrol.dmactive);
+    } else if (address == DM_AUTHDATA) {
+      result = challenge;
+    }
+    *value = result;
+    return true;
+  }
   if (address >= DM_DATA0 && address < DM_DATA0 + abstractcs.datacount) {
     unsigned i = address - DM_DATA0;
     assert(dmdata.size() >= 4);
@@ -461,15 +533,19 @@ bool debug_module_t::dmi_read(unsigned address, uint32_t *value)
       result = -1;
       D(fprintf(stderr, "\ndmi_read(0x%02x (progbuf[%d]) -> -1 because abstractcs.busy==true\n", address, i));
     }
+    if (abstractcs.busy && abstractcs.cmderr == CMDERR_NONE) {
+      abstractcs.cmderr = CMDERR_BUSY;
+    }
     if (!abstractcs.busy && ((abstractauto.autoexecprogbuf >> i) & 1)) {
       perform_abstract_command();
     }
 
+  } else if (!sb_register_present(address)) {
+    // Absent System Bus registers read 0.
   } else {
     switch (address) {
       case DM_DMCONTROL:
         {
-          result = set_field(result, DM_DMCONTROL_HALTREQ, dmcontrol.haltreq);
           result = set_field(result, DM_DMCONTROL_RESUMEREQ, dmcontrol.resumereq);
           result = set_field(result, DM_DMCONTROL_HARTSELHI,
               dmcontrol.hartsel >> DM_DMCONTROL_HARTSELLO_LENGTH);
@@ -491,9 +567,13 @@ bool debug_module_t::dmi_read(unsigned address, uint32_t *value)
           dmstatus.anyresumeack = false;
           dmstatus.allunavail = true;
           dmstatus.anyunavail = false;
+          bool allhavereset = true;
+          bool anyhavereset = false;
           for (const auto& [hart_id, hart] : sim->get_harts()) {
             if (hart_selected(hart_id)) {
               dmstatus.allnonexistant = false;
+              allhavereset &= hart_state[hart_id].havereset;
+              anyhavereset |= hart_state[hart_id].havereset;
               if (hart_state[hart_id].resumeack) {
                 dmstatus.anyresumeack = true;
               } else {
@@ -522,8 +602,8 @@ bool debug_module_t::dmi_read(unsigned address, uint32_t *value)
 
           result = set_field(result, DM_DMSTATUS_IMPEBREAK,
               dmstatus.impebreak);
-          result = set_field(result, DM_DMSTATUS_ALLHAVERESET, selected_hart_state().havereset);
-          result = set_field(result, DM_DMSTATUS_ANYHAVERESET, selected_hart_state().havereset);
+          result = set_field(result, DM_DMSTATUS_ALLHAVERESET, allhavereset);
+          result = set_field(result, DM_DMSTATUS_ANYHAVERESET, anyhavereset);
           result = set_field(result, DM_DMSTATUS_ALLNONEXISTENT, dmstatus.allnonexistant);
           result = set_field(result, DM_DMSTATUS_ALLUNAVAIL, dmstatus.allunavail);
           result = set_field(result, DM_DMSTATUS_ALLRUNNING, dmstatus.allrunning);
@@ -629,6 +709,20 @@ bool debug_module_t::dmi_read(unsigned address, uint32_t *value)
           sbcs.sbbusyerror = true;
         }
         break;
+      case DM_HALTSUM0:
+      case DM_HALTSUM1:
+        {
+          // Each haltsum0 bit is one hart; each haltsum1 bit is a group of 32
+          unsigned shift = address == DM_HALTSUM1 ? 5 : 0;
+          unsigned span = 32U << shift;
+          unsigned base = dmcontrol.hartsel & ~(span - 1);
+          for (unsigned n = base; n < base + span && n < sim->get_cfg().nprocs(); n++) {
+            size_t hart_id = sim->get_cfg().hartids[n];
+            if (hart_available(hart_id) && hart_state[hart_id].halted)
+              result |= 1U << ((n - base) >> shift);
+          }
+        }
+        break;
       case DM_AUTHDATA:
         result = challenge;
         break;
@@ -641,9 +735,9 @@ bool debug_module_t::dmi_read(unsigned address, uint32_t *value)
         }
         break;
       default:
+        // Unimplemented DM registers read 0
         result = 0;
-        D(fprintf(stderr, "Unexpected. Returning Error."));
-        return false;
+        break;
     }
   }
   D(fprintf(stderr, "0x%x\n", result));
@@ -679,11 +773,47 @@ void debug_module_t::run_test_idle()
   }
 }
 
+bool debug_module_t::harts_parked() const
+{
+  if (abstractcs.busy && !abstract_command_completed)
+    return false;
+  for (const auto& [hart_id, _] : sim->get_harts()) {
+    if (!hart_state[hart_id].halted || debug_rom_flags[hart_id])
+      return false;
+  }
+  return true;
+}
+
 static bool is_fpu_reg(unsigned regno)
 {
   return (regno >= 0x1020 && regno <= 0x103f) || regno == CSR_FFLAGS ||
     regno == CSR_FRM || regno == CSR_FCSR;
 }
+
+using handle_memory_func = std::uint32_t (*)(std::uint32_t src, std::uint32_t base, std::int32_t offset);
+using handle_mstatus_func = std::uint32_t (*)(std::uint32_t rd, std::uint32_t rs1, std::uint32_t csr);
+
+// Access Register aarsize: 2 and 3 are the 32- and 64-bit accesses. The only
+// other defined value is 128-bit, and nothing here is a register that wide.
+static bool reg_size_supported(unsigned size)
+{
+  return size >= AC_ACCESS_REGISTER_AARSIZE_32BIT &&
+         size <= AC_ACCESS_REGISTER_AARSIZE_64BIT;
+}
+
+static unsigned size2index(unsigned size)
+{
+  assert(reg_size_supported(size));
+  return size - 2;
+}
+
+// Both fields must sit above bit 12: lui only carries the upper 20 bits.
+static constexpr std::uint32_t saved_mstatus_mask = MSTATUS_MPRV | MSTATUS_FS;
+
+static constexpr std::array<handle_memory_func, 2> aar_lx = {&lw, &ld};
+static constexpr std::array<handle_memory_func, 2> aar_sx = {&sw, &sd};
+static constexpr std::array<handle_memory_func, 2> aar_flx = {&flw, &fld};
+static constexpr std::array<handle_memory_func, 2> aar_fsx = {&fsw, &fsd};
 
 bool debug_module_t::perform_abstract_command()
 {
@@ -702,10 +832,14 @@ bool debug_module_t::perform_abstract_command()
   constexpr decltype(cmdtype) CMDTYPE_ACCESS_REGISTER = 0ULL;
   constexpr decltype(cmdtype) CMDTYPE_ACCESS_MEMORY = 2ULL;
 
-  if (cmdtype == CMDTYPE_ACCESS_REGISTER)
+  // Command bits that are defined as 0
+  constexpr uint32_t ACCESS_REGISTER_ZERO = 1U << 23;
+  constexpr uint32_t ACCESS_MEMORY_ZERO = (3U << 17) | 0x3fffU;
+
+  if (cmdtype == CMDTYPE_ACCESS_REGISTER && !(command & ACCESS_REGISTER_ZERO))
     return perform_abstract_register_access();
 
-  if (cmdtype == CMDTYPE_ACCESS_MEMORY)
+  if (cmdtype == CMDTYPE_ACCESS_MEMORY && !(command & ACCESS_MEMORY_ZERO))
     return perform_abstract_memory_access();
 
   abstractcs.cmderr = CMDERR_NOTSUP;
@@ -714,180 +848,241 @@ bool debug_module_t::perform_abstract_command()
 
 bool debug_module_t::perform_abstract_register_access()
 {
-  // register access
-  unsigned size = get_field(command, AC_ACCESS_REGISTER_AARSIZE);
   bool write = get_field(command, AC_ACCESS_REGISTER_WRITE);
+  bool transfer = get_field(command, AC_ACCESS_REGISTER_TRANSFER);
+  bool postexec = get_field(command, AC_ACCESS_REGISTER_POSTEXEC);
+  unsigned size = get_field(command, AC_ACCESS_REGISTER_AARSIZE);
   unsigned regno = get_field(command, AC_ACCESS_REGISTER_REGNO);
 
-    if (!selected_hart_state().halted) {
-      abstractcs.cmderr = CMDERR_HALTRESUME;
-      return true;
-    }
-
-    assert(size < 8);
-    // Check if register fit in dmdata
-    if ((1U << size) > dmdata.size()) {
-      abstractcs.cmderr = CMDERR_NOTSUP;
-      return true;
-    }
-
-  unsigned i = 0;
-  if (get_field(command, AC_ACCESS_REGISTER_TRANSFER)) {
-
-    if (is_fpu_reg(regno)) {
-      // Save S0
-      write32(debug_abstract, i++, csrw(S0, CSR_DSCRATCH0));
-      // Save mstatus
-      write32(debug_abstract, i++, csrr(S0, CSR_MSTATUS));
-      write32(debug_abstract, i++, csrw(S0, CSR_DSCRATCH1));
-      // Set mstatus.fs
-      assert((MSTATUS_FS & 0xfff) == 0);
-      write32(debug_abstract, i++, lui(S0, MSTATUS_FS >> 12));
-      write32(debug_abstract, i++, csrrs(ZERO, S0, CSR_MSTATUS));
-    }
-
-    if (regno < 0x1000 && config.support_abstract_csr_access) {
-      if (!is_fpu_reg(regno)) {
-        write32(debug_abstract, i++, csrw(S0, CSR_DSCRATCH0));
-      }
-
-      if (write) {
-        switch (size) {
-          case 2:
-            write32(debug_abstract, i++, lw(S0, ZERO, debug_data_start));
-            break;
-          case 3:
-            write32(debug_abstract, i++, ld(S0, ZERO, debug_data_start));
-            break;
-          default:
-            abstractcs.cmderr = CMDERR_NOTSUP;
-            return true;
-        }
-        write32(debug_abstract, i++, csrw(S0, regno));
-
-      } else {
-        write32(debug_abstract, i++, csrr(S0, regno));
-        switch (size) {
-          case 2:
-            write32(debug_abstract, i++, sw(S0, ZERO, debug_data_start));
-            break;
-          case 3:
-            write32(debug_abstract, i++, sd(S0, ZERO, debug_data_start));
-            break;
-          default:
-            abstractcs.cmderr = CMDERR_NOTSUP;
-            return true;
-        }
-      }
-      if (!is_fpu_reg(regno)) {
-        write32(debug_abstract, i++, csrr(S0, CSR_DSCRATCH0));
-      }
-
-    } else if (regno >= 0x1000 && regno < 0x1020) {
-      unsigned regnum = regno - 0x1000;
-
-      switch (size) {
-        case 2:
-          if (write)
-            write32(debug_abstract, i++, lw(regnum, ZERO, debug_data_start));
-          else
-            write32(debug_abstract, i++, sw(regnum, ZERO, debug_data_start));
-          break;
-        case 3:
-          if (write)
-            write32(debug_abstract, i++, ld(regnum, ZERO, debug_data_start));
-          else
-            write32(debug_abstract, i++, sd(regnum, ZERO, debug_data_start));
-          break;
-        default:
-          abstractcs.cmderr = CMDERR_NOTSUP;
-          return true;
-      }
-
-      if (regno == 0x1000 + S0 && write) {
-        /*
-         * The exception handler starts out be restoring dscratch to s0,
-         * which was saved before executing the abstract memory region. Since
-         * we just wrote s0, also make sure to write that same value to
-         * dscratch in case an exception occurs in a program buffer that
-         * might be executed later.
-         */
-        write32(debug_abstract, i++, csrw(S0, CSR_DSCRATCH0));
-      }
-
-    } else if (regno >= 0x1020 && regno < 0x1040 && config.support_abstract_fpr_access) {
-      unsigned fprnum = regno - 0x1020;
-
-      if (write) {
-        switch (size) {
-          case 2:
-            write32(debug_abstract, i++, flw(fprnum, ZERO, debug_data_start));
-            break;
-          case 3:
-            write32(debug_abstract, i++, fld(fprnum, ZERO, debug_data_start));
-            break;
-          default:
-            abstractcs.cmderr = CMDERR_NOTSUP;
-            return true;
-        }
-
-      } else {
-        switch (size) {
-          case 2:
-            write32(debug_abstract, i++, fsw(fprnum, ZERO, debug_data_start));
-            break;
-          case 3:
-            write32(debug_abstract, i++, fsd(fprnum, ZERO, debug_data_start));
-            break;
-          default:
-            abstractcs.cmderr = CMDERR_NOTSUP;
-            return true;
-        }
-      }
-
-      } else if (regno >= 0xc000 && (regno & 1) == 1) {
-        // Support odd-numbered custom registers, to allow for debugger testing.
-        unsigned custom_number = regno - 0xc000;
-        abstractcs.cmderr = CMDERR_NONE;
-        if (write) {
-          // Writing V to custom register N will cause future reads of N to
-          // return V, reads of N-1 will return V-1, etc.
-          assert(dmdata.size() >= 4);
-          custom_base = read32(get_dmdata_checked(1), 0) - custom_number;
-        } else {
-          write32(get_dmdata_checked(1), 0, custom_number + custom_base);
-          write32(get_dmdata_checked(2), 1, 0);
-        }
-        return true;
-
-    } else {
-      abstractcs.cmderr = CMDERR_NOTSUP;
-      return true;
-    }
-
-    if (is_fpu_reg(regno)) {
-      // restore mstatus
-      write32(debug_abstract, i++, csrr(S0, CSR_DSCRATCH1));
-      write32(debug_abstract, i++, csrw(S0, CSR_MSTATUS));
-      // restore s0
-      write32(debug_abstract, i++, csrr(S0, CSR_DSCRATCH0));
-    }
+  if (!selected_hart_state().halted) {
+    abstractcs.cmderr = CMDERR_HALTRESUME;
+    return true;
   }
 
-  if (get_field(command, AC_ACCESS_REGISTER_POSTEXEC)) {
-    write32(debug_abstract, i,
-        jal(ZERO, debug_progbuf_start - debug_abstract_start - 4 * i));
-    i++;
-  } else {
-    write32(debug_abstract, i++, ebreak());
+  if (get_field(command, AC_ACCESS_REGISTER_AARPOSTINCREMENT) ||
+      (postexec && config.progbufsize == 0)) {
+    abstractcs.cmderr = CMDERR_NOTSUP;
+    return true;
   }
 
-  debug_rom_flags[selected_hart_id()] |= 1 << DEBUG_ROM_FLAG_GO;
-  rti_remaining = config.abstract_rti;
-  abstract_command_completed = false;
+  assert(size < 8);
+  if (transfer && (1U << size) > dmdata.size()) {
+    abstractcs.cmderr = CMDERR_NOTSUP;
+    return true;
+  }
 
-  abstractcs.busy = true;
+  // Support odd-numbered custom registers, to allow for debugger testing.
+  if (transfer && regno >= 0xc000 && (regno & 1))
+    return aar_handle_custom_register(regno, write);
+
+  if (transfer && !aar_transfer_supported(regno, size)) {
+    abstractcs.cmderr = CMDERR_NOTSUP;
+    return true;
+  }
+
+  // Nothing is emitted without a transfer.
+  bool fpu_reg = transfer && is_fpu_reg(regno);
+  unsigned offset = 0;
+
+  if (transfer) {
+    aar_emit_prologue(offset, fpu_reg);
+    aar_handle_register_transfer(regno, size, write, offset);
+    emit_epilogue(offset, fpu_reg);
+  }
+
+  emit_terminator(offset, postexec);
+
+  assert(offset <= debug_abstract_size);
+  start_command_execution();
+
+  abstractcs.cmderr = CMDERR_NONE;
   return true;
+}
+
+// Everything a transfer can reject, so that nothing is emitted for a command
+// that is going to fail.
+bool debug_module_t::aar_transfer_supported(unsigned regno, unsigned size) const
+{
+  if (!reg_size_supported(size))
+    return false;
+
+  if (regno < 0x1000)
+    return config.support_abstract_csr_access;
+
+  if (regno < 0x1020)
+    return true;
+
+  if (regno < 0x1040)
+    return config.support_abstract_fpr_access;
+
+  return false;
+}
+
+void debug_module_t::aar_handle_register_transfer(unsigned regno,
+    unsigned size, bool write, unsigned &offset)
+{
+  assert(aar_transfer_supported(regno, size));
+
+  if (regno < 0x1000)
+    aar_emit_csr_transfer(regno, size, write, offset);
+  else if (regno < 0x1020)
+    aar_emit_gpr_transfer(regno, size, write, offset);
+  else
+    aar_emit_fpr_transfer(regno, size, write, offset);
+}
+
+void debug_module_t::aar_emit_csr_transfer(unsigned regno, unsigned size, bool write, unsigned &offset)
+{
+  auto size_index = size2index(size);
+
+  if (write) {
+    write32(debug_abstract, offset++, aar_lx[size_index](S0, ZERO, debug_data_start));
+    if (regno == CSR_DCSR) {
+      // Update the saved dcsr value.
+      write32(debug_abstract, offset++, andi(S1, S0, DCSR_MPRVEN));
+      write32(debug_abstract, offset++, ori(S1, S1, DEBUG_ROM_SAVED_STATE_VALID));
+      write32(debug_abstract, offset++, sw(S1, ZERO, DEBUG_ROM_SAVED_STATE));
+      // Keep mprven clear for the rest of the sequence: the epilogue puts the
+      // requested value back from the record.
+      write32(debug_abstract, offset++, andi(S0, S0, ~DCSR_MPRVEN));
+    }
+    write32(debug_abstract, offset++, csrw(S0, regno));
+    return;
+  }
+
+  write32(debug_abstract, offset++, csrr(S0, regno));
+  if (regno == CSR_DCSR) {
+    // The prologue has already cleared mprven, so report what it recorded.
+    write32(debug_abstract, offset++, lw(S1, ZERO, DEBUG_ROM_SAVED_STATE));
+    write32(debug_abstract, offset++, andi(S1, S1, DCSR_MPRVEN));
+    write32(debug_abstract, offset++, or_(S0, S0, S1));
+  }
+  write32(debug_abstract, offset++, aar_sx[size_index](S0, ZERO, debug_data_start));
+}
+
+void debug_module_t::aar_emit_gpr_transfer(unsigned regno, unsigned size, bool write,
+    unsigned &offset)
+{
+  auto regnum = regno - 0x1000;
+  auto size_index = size2index(size);
+  auto op = write ? aar_lx[size_index] : aar_sx[size_index];
+
+  if (regnum != S0 && regnum != S1) {
+    write32(debug_abstract, offset++, op(regnum, ZERO, debug_data_start));
+    return;
+  }
+
+  // s0 and s1 are scratch registers.
+  auto dscratchx = (regnum == S0) ? CSR_DSCRATCH0 : CSR_DSCRATCH1;
+  aar_emit_csr_transfer(dscratchx, size, write, offset);
+}
+
+void debug_module_t::aar_emit_fpr_transfer(unsigned regno,
+    unsigned size, bool write, unsigned &offset)
+{
+  auto fprnum = regno - 0x1020;
+  auto size_index = size2index(size);
+  auto op = write ? aar_flx[size_index] : aar_fsx[size_index];
+  write32(debug_abstract, offset++, op(fprnum, ZERO, debug_data_start));
+}
+
+bool debug_module_t::aar_handle_custom_register(unsigned regno, bool write)
+{
+  unsigned custom_number = regno - 0xc000;
+  abstractcs.cmderr = CMDERR_NONE;
+  if (write) {
+    // Writing V to custom register N will cause future reads of N to
+    // return V, reads of N-1 will return V-1, etc.
+    assert(dmdata.size() >= 4);
+    custom_base = read32(get_dmdata_checked(1), 0) - custom_number;
+  } else {
+    write32(get_dmdata_checked(1), 0, custom_number + custom_base);
+    write32(get_dmdata_checked(2), 1, 0);
+  }
+  return true;
+}
+
+void debug_module_t::emit_save_state(unsigned &offset, bool save_mstatus)
+{
+  const std::uint32_t flags = DEBUG_ROM_SAVED_STATE_VALID |
+    (save_mstatus ? DEBUG_ROM_SAVED_STATE_MSTATUS : 0);
+
+  if (save_mstatus) {
+    // s0 takes the masked mstatus, so s1 serves twice: first as the temporary
+    // for the mask, then as the destination of the dcsr read.
+    write32(debug_abstract, offset++, lui(S1, saved_mstatus_mask >> 12));
+    write32(debug_abstract, offset++, csrr(S0, CSR_MSTATUS));
+    write32(debug_abstract, offset++, and_(S0, S0, S1));
+    write32(debug_abstract, offset++, csrrci(S1, DCSR_MPRVEN, CSR_DCSR));
+    write32(debug_abstract, offset++, andi(S1, S1, DCSR_MPRVEN));
+    write32(debug_abstract, offset++, or_(S1, S1, S0));
+  } else {
+    write32(debug_abstract, offset++, csrrci(S1, DCSR_MPRVEN, CSR_DCSR));
+    write32(debug_abstract, offset++, andi(S1, S1, DCSR_MPRVEN));
+  }
+
+  write32(debug_abstract, offset++, ori(S1, S1, flags));
+  write32(debug_abstract, offset++, sw(S1, ZERO, DEBUG_ROM_SAVED_STATE));
+}
+
+void debug_module_t::emit_prologue(unsigned &offset, bool save_mstatus)
+{
+  write32(debug_abstract, offset++, csrw(S0, CSR_DSCRATCH0));
+  write32(debug_abstract, offset++, csrw(S1, CSR_DSCRATCH1));
+
+  emit_save_state(offset, save_mstatus);
+}
+
+// Undo emit_save_state and drop the record. The Debug ROM exception handler
+// does the same for a sequence that trapped earlier.
+void debug_module_t::emit_restore_state(unsigned &offset, bool restore_mstatus)
+{
+  write32(debug_abstract, offset++, lw(S0, ZERO, DEBUG_ROM_SAVED_STATE));
+  write32(debug_abstract, offset++, sw(ZERO, ZERO, DEBUG_ROM_SAVED_STATE));
+
+  // s0 keeps the record for the mstatus part below.
+  write32(debug_abstract, offset++, andi(S1, S0, DCSR_MPRVEN));
+  write32(debug_abstract, offset++, csrrci(ZERO, DCSR_MPRVEN, CSR_DCSR));
+  write32(debug_abstract, offset++, csrrs(ZERO, S1, CSR_DCSR));
+
+  if (restore_mstatus) {
+    write32(debug_abstract, offset++, lui(S1, saved_mstatus_mask >> 12));
+    write32(debug_abstract, offset++, csrrc(ZERO, S1, CSR_MSTATUS));
+    write32(debug_abstract, offset++, and_(S1, S0, S1));
+    write32(debug_abstract, offset++, csrrs(ZERO, S1, CSR_MSTATUS));
+  }
+}
+
+void debug_module_t::emit_epilogue(unsigned &offset, bool restore_mstatus)
+{
+  emit_restore_state(offset, restore_mstatus);
+
+  write32(debug_abstract, offset++, csrr(S0, CSR_DSCRATCH0));
+  write32(debug_abstract, offset++, csrr(S1, CSR_DSCRATCH1));
+}
+
+void debug_module_t::aar_emit_prologue(unsigned &offset, bool fpu_reg)
+{
+  emit_prologue(offset, fpu_reg);
+
+  if (!fpu_reg)
+    return;
+
+  // Force MSTATUS.FS dirty so that the transfer does not trap.
+  write32(debug_abstract, offset++, lui(S1, MSTATUS_FS >> 12));
+  write32(debug_abstract, offset++, csrrs(ZERO, S1, CSR_MSTATUS));
+}
+
+void debug_module_t::emit_terminator(unsigned &offset, bool postexec)
+{
+  if (!postexec) {
+    write32(debug_abstract, offset++, ebreak());
+    return;
+  }
+
+  write32(debug_abstract, offset,
+      jal(ZERO, debug_progbuf_start - debug_abstract_start - 4 * offset));
+  offset++;
 }
 
 static unsigned idx(unsigned xlen)
@@ -913,76 +1108,73 @@ bool debug_module_t::perform_abstract_memory_access() {
   }
 
   unsigned offset = 0;
-  generate_initial_sequence(aamvirtual, offset);
-  is_write ? handle_memory_write(xlen, aamsize, offset)
-           : handle_memory_read(xlen, aamsize, offset);
+  aam_emit_prologue(aamvirtual, offset);
+  is_write ? aam_emit_memory_write(xlen, aamsize, aampostincrement, offset)
+           : aam_emit_memory_read(xlen, aamsize, aampostincrement, offset);
 
-  if (aampostincrement)
-    handle_post_increment(xlen, aamsize, offset);
-
-  generate_termination_sequence(offset);
+  emit_epilogue(offset, /* restore_mstatus */ true);
+  emit_terminator(offset, /* postexec */ false);
+  assert(offset <= debug_abstract_size);
   start_command_execution();
 
   abstractcs.cmderr = CMDERR_NONE;
   return true;
 }
 
-using handle_memory_func = uint32_t (*)(unsigned rd_src, unsigned base, uint16_t offset);
-using handle_mstatus_func = uint32_t(*)(unsigned rd, unsigned rs1, unsigned csr);
-static constexpr std::array<handle_memory_func, 4> lx = {&lb, &lh, &lw, &ld};
-static constexpr std::array<handle_memory_func, 4> sx = {&sb, &sh, &sw, &sd};
-static constexpr std::array<handle_mstatus_func, 2> csrrx = {&csrrc, &csrrs};
+static constexpr std::array<handle_memory_func, 4> aam_lx = {&lb, &lh, &lw, &ld};
+static constexpr std::array<handle_memory_func, 4> aam_sx = {&sb, &sh, &sw, &sd};
+static constexpr std::array<handle_mstatus_func, 2> aam_csrrx = {&csrrc, &csrrs};
 
 unsigned debug_module_t::arg(unsigned xlen, unsigned idx)
 {
   return debug_data_start + idx * xlen / 8;
 }
 
-void debug_module_t::handle_memory_read(size_t xlen, unsigned aamsize, unsigned &offset)
+void debug_module_t::aam_emit_memory_read(size_t xlen,
+    unsigned aamsize, bool aampostincrement, unsigned &offset)
 {
-  write32(debug_abstract, offset++, lx[idx(xlen)](S1, ZERO, arg(xlen, 1)));
-  write32(debug_abstract, offset++, lx[aamsize](S1, S1, 0));
-  write32(debug_abstract, offset++, sx[idx(xlen)](S1, ZERO, arg(xlen, 0)));
-}
+  write32(debug_abstract, offset++, aam_lx[idx(xlen)](S1, ZERO, arg(xlen, 1)));
 
-void debug_module_t::handle_memory_write(size_t xlen, unsigned aamsize, unsigned &offset)
-{
-  // Use Arg1 as temporary storage for old mstatus value
-  write32(debug_abstract, offset++, lx[idx(xlen)](S1, ZERO, arg(xlen, 1))); // Arg1 -> S1
-  write32(debug_abstract, offset++, sx[idx(xlen)](S0, ZERO, arg(xlen, 1))); // S0 -> Arg1
-  write32(debug_abstract, offset++, lx[idx(xlen)](S0, ZERO, arg(xlen, 0))); // Arg0 -> S0
+  write32(debug_abstract, offset++, csrrsi(ZERO, DCSR_MPRVEN, CSR_DCSR));
+  write32(debug_abstract, offset++, aam_lx[aamsize](S1, S1, 0));
+  write32(debug_abstract, offset++, csrrci(ZERO, DCSR_MPRVEN, CSR_DCSR));
 
-  write32(debug_abstract, offset++, sx[aamsize](S0, S1, 0));
+  write32(debug_abstract, offset++, aam_sx[idx(xlen)](S1, ZERO, arg(xlen, 0)));
 
-  write32(debug_abstract, offset++, lx[idx(xlen)](S0, ZERO, arg(xlen, 1))); // Restore S0
-  write32(debug_abstract, offset++, sx[idx(xlen)](S1, ZERO, arg(xlen, 1))); // Restore Arg1
-}
+  if (!aampostincrement)
+    return;
 
-void debug_module_t::handle_post_increment(size_t xlen, unsigned aamsize, unsigned &offset)
-{
-  write32(debug_abstract, offset++, lx[idx(xlen)](S1, ZERO, arg(xlen, 1)));
+  // Increment after the access: a fault leaves arg1 as the debugger set it.
+  write32(debug_abstract, offset++, aam_lx[idx(xlen)](S1, ZERO, arg(xlen, 1)));
   write32(debug_abstract, offset++, addi(S1, S1, 1U << aamsize));
-  write32(debug_abstract, offset++, sx[idx(xlen)](S1, ZERO, arg(xlen, 1)));
+  write32(debug_abstract, offset++, aam_sx[idx(xlen)](S1, ZERO, arg(xlen, 1)));
 }
 
-void debug_module_t::generate_initial_sequence(bool aamvirtual, unsigned &offset)
+void debug_module_t::aam_emit_memory_write(size_t xlen,
+    unsigned aamsize, bool aampostincrement, unsigned &offset)
 {
-  write32(debug_abstract, offset++, csrw(S0, CSR_DSCRATCH0));
-  write32(debug_abstract, offset++, csrw(S1, CSR_DSCRATCH1));
+  write32(debug_abstract, offset++, aam_lx[idx(xlen)](S1, ZERO, arg(xlen, 1)));
+  write32(debug_abstract, offset++, aam_lx[idx(xlen)](S0, ZERO, arg(xlen, 0)));
 
-  // Modify mstatus.mprv and save old mstatus
+  write32(debug_abstract, offset++, csrrsi(ZERO, DCSR_MPRVEN, CSR_DCSR));
+  write32(debug_abstract, offset++, aam_sx[aamsize](S0, S1, 0));
+  write32(debug_abstract, offset++, csrrci(ZERO, DCSR_MPRVEN, CSR_DCSR));
+
+  if (!aampostincrement)
+    return;
+
+  write32(debug_abstract, offset++, addi(S1, S1, 1U << aamsize));
+  write32(debug_abstract, offset++, aam_sx[idx(xlen)](S1, ZERO, arg(xlen, 1)));
+}
+
+void debug_module_t::aam_emit_prologue(bool aamvirtual, unsigned &offset)
+{
+  // The sequence moves mstatus.MPRV around the access.
+  emit_prologue(offset, /* save_mstatus */ true);
+
+  // Set MPRV for a virtual access, clear it for a physical one.
   write32(debug_abstract, offset++, lui(S0, MSTATUS_MPRV >> 12));
-  write32(debug_abstract, offset++, csrrx[aamvirtual](S0, S0, CSR_MSTATUS));
-}
-
-void debug_module_t::generate_termination_sequence(unsigned &offset)
-{
-  // Restore mstatus
-  write32(debug_abstract, offset++, csrw(S0, CSR_MSTATUS));
-
-  write32(debug_abstract, offset++, csrr(S0, CSR_DSCRATCH0));
-  write32(debug_abstract, offset++, csrr(S1, CSR_DSCRATCH1));
-  write32(debug_abstract, offset++, ebreak());
+  write32(debug_abstract, offset++, aam_csrrx[aamvirtual](ZERO, S0, CSR_MSTATUS));
 }
 
 void debug_module_t::start_command_execution()
@@ -997,9 +1189,14 @@ bool debug_module_t::dmi_write(unsigned address, uint32_t value)
 {
   D(fprintf(stderr, "dmi_write(0x%x, 0x%x)\n", address, value));
 
+  // Only dmactive can be changed while the DM is held in reset.
+  if (!dmcontrol.dmactive && address != DM_DMCONTROL)
+    return true;
+
+  // Until the debugger authenticates, writes to other registers are ignored.
   if (!dmstatus.authenticated && address != DM_AUTHDATA &&
       address != DM_DMCONTROL)
-    return false;
+    return true;
 
   if (address >= DM_DATA0 && address < DM_DATA0 + abstractcs.datacount) {
     unsigned i = address - DM_DATA0;
@@ -1021,23 +1218,34 @@ bool debug_module_t::dmi_write(unsigned address, uint32_t value)
     if (!abstractcs.busy)
       write32(program_buffer, i, value);
 
+    if (abstractcs.busy && abstractcs.cmderr == CMDERR_NONE) {
+      abstractcs.cmderr = CMDERR_BUSY;
+    }
+
     if (!abstractcs.busy && ((abstractauto.autoexecprogbuf >> i) & 1)) {
       perform_abstract_command();
     }
     return true;
 
+  } else if (!sb_register_present(address)) {
+    // Writes to absent System Bus registers have no effect.
+    return true;
   } else {
     switch (address) {
       case DM_DMCONTROL:
         {
-          if (!dmcontrol.dmactive && get_field(value, DM_DMCONTROL_DMACTIVE))
+          bool dmactive = get_field(value, DM_DMCONTROL_DMACTIVE);
+          // Reset on deactivation, and discard any late hart writes when
+          // reactivating. The debug ROM can keep running while inactive.
+          if (!dmactive || !dmcontrol.dmactive)
             reset();
-          dmcontrol.dmactive = get_field(value, DM_DMCONTROL_DMACTIVE);
+          dmcontrol.dmactive = dmactive;
           if (!dmstatus.authenticated || !dmcontrol.dmactive)
             return true;
 
           dmcontrol.haltreq = get_field(value, DM_DMCONTROL_HALTREQ);
-          dmcontrol.resumereq = get_field(value, DM_DMCONTROL_RESUMEREQ);
+          // resumereq is ignored if haltreq is set
+          dmcontrol.resumereq = get_field(value, DM_DMCONTROL_RESUMEREQ) && !dmcontrol.haltreq;
           dmcontrol.hartreset = get_field(value, DM_DMCONTROL_HARTRESET);
           dmcontrol.ndmreset = get_field(value, DM_DMCONTROL_NDMRESET);
           if (config.support_hasel)
@@ -1057,9 +1265,11 @@ bool debug_module_t::dmi_write(unsigned address, uint32_t value)
               } else {
                 hart->halt_request = hart->HR_NONE;
               }
-              if (dmcontrol.resumereq && hart_available(hart_id)) {
-                D(fprintf(stderr, "resume hart %d\n", hart_id));
-                debug_rom_flags[hart_id] |= (1 << DEBUG_ROM_FLAG_RESUME);
+              if (dmcontrol.resumereq) {
+                if (hart_available(hart_id) && hart_state[hart_id].halted) {
+                  D(fprintf(stderr, "resume hart %d\n", hart_id));
+                  debug_rom_flags[hart_id] |= (1 << DEBUG_ROM_FLAG_RESUME);
+                }
                 hart_state[hart_id].resumeack = false;
               }
               if (dmcontrol.hartreset && hart_available(hart_id)) {
@@ -1097,16 +1307,27 @@ bool debug_module_t::dmi_write(unsigned address, uint32_t value)
         return true;
 
       case DM_ABSTRACTCS:
+        if (abstractcs.busy) {
+          if (abstractcs.cmderr == CMDERR_NONE)
+            abstractcs.cmderr = CMDERR_BUSY;
+          return true;
+        }
         abstractcs.cmderr = (cmderr_t) (((uint32_t) (abstractcs.cmderr)) & (~(uint32_t)(get_field(value, DM_ABSTRACTCS_CMDERR))));
         return true;
 
       case DM_ABSTRACTAUTO:
-        if (config.support_abstractauto) {
-          abstractauto.autoexecprogbuf = get_field(value,
-              DM_ABSTRACTAUTO_AUTOEXECPROGBUF);
-          abstractauto.autoexecdata = get_field(value,
-              DM_ABSTRACTAUTO_AUTOEXECDATA);
+        if (!config.support_abstractauto)
+          return true;
+        if (abstractcs.busy) {
+          if (abstractcs.cmderr == CMDERR_NONE)
+            abstractcs.cmderr = CMDERR_BUSY;
+          return true;
         }
+        // Bits for data and progbuf registers that don't exist are 0.
+        abstractauto.autoexecprogbuf = get_field(value,
+            DM_ABSTRACTAUTO_AUTOEXECPROGBUF) & ((1U << config.progbufsize) - 1);
+        abstractauto.autoexecdata = get_field(value,
+            DM_ABSTRACTAUTO_AUTOEXECDATA) & ((1U << config.datacount) - 1);
         return true;
       case DM_SBCS:
         sbcs.readonaddr = get_field(value, DM_SBCS_SBREADONADDR);
@@ -1179,7 +1400,10 @@ bool debug_module_t::dmi_write(unsigned address, uint32_t value)
         if (config.support_haltgroups &&
             get_field(value, DM_DMCS2_HGWRITE) &&
             get_field(value, DM_DMCS2_GROUPTYPE) == 0) {
-          selected_hart_state().haltgroup = get_field(value, DM_DMCS2_GROUP);
+          for (const auto& [hart_id, hart] : sim->get_harts()) {
+            if (hart_selected(hart_id))
+              hart_state[hart_id].haltgroup = get_field(value, DM_DMCS2_GROUP);
+          }
         }
         return true;
       case DM_CUSTOM:
@@ -1189,7 +1413,8 @@ bool debug_module_t::dmi_write(unsigned address, uint32_t value)
         return true;
     }
   }
-  return false;
+  // Writes to unimplemented or read-only DM registers have no effect
+  return true;
 }
 
 void debug_module_t::proc_reset(unsigned id)

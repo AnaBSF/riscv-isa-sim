@@ -25,6 +25,9 @@
 #define FIRST_HPMCOUNTER 3
 #define N_HPMCOUNTERS 29
 
+#define MHPMEVENT_EVENT 0x00FFFFFFFFFFFFFFULL
+#define HPM_EVENT_SLT_X0 1
+
 class processor_t;
 class mmu_t;
 typedef reg_t (*insn_func_t)(processor_t*, insn_t, reg_t);
@@ -118,8 +121,10 @@ struct state_t
   csr_t_p mcounteren;
   csr_t_p mcountinhibit;
   csr_t_p mevent[N_HPMCOUNTERS];
-  csr_t_p mnstatus;
+  hpmcounter_csr_t_p mhpmcounter[N_HPMCOUNTERS];  // null without Zihpm
+  mnstatus_csr_t_p mnstatus;
   csr_t_p mnepc;
+  csr_t_p mncause;
   csr_t_p scounteren;
   csr_t_p sepc;
   csr_t_p stval;
@@ -251,11 +256,13 @@ public:
   void enable_log_commits();
   bool get_log_commits_enabled() const { return log_commits_enabled; }
   void reset();
+  void count_hpm_event(reg_t event); // count event in each mhpmcounter that selects it
   void step(size_t n); // run for n cycles
   void put_csr(int which, reg_t val);
   uint32_t get_id() const { return id; }
   reg_t get_csr(int which, insn_t insn, bool write, bool peek = 0);
   reg_t get_csr(int which) { return get_csr(which, insn_t(0), false, true); }
+  reg_t get_csr_for_write(int which);
   mmu_t* get_mmu() { return mmu; }
   state_t* get_state() { return &state; }
   unsigned get_xlen() const { return xlen; }
@@ -315,9 +322,19 @@ public:
   bool supports_impl(uint8_t impl) const {
     return impl_table[impl];
   }
-  reg_t pc_alignment_mask() {
-    const int ialign = extension_enabled(EXT_ZCA) ? 16 : 32;
-    return ~(reg_t)(ialign == 16 ? 0 : 2);
+  unsigned ilen() const {
+    return ibytes * 8;
+  }
+  unsigned ialign() const {
+    return extension_enabled(EXT_ZCA) ? 16 : 32;
+  }
+  unsigned insn_length(insn_bits_t b) const {
+    const auto length_a16 = INSN_LENGTH(b);
+    const auto length = length_a16 + (ialign() == 32 ? (length_a16 & 2) : 0);
+    return std::min(ibytes, length);
+  }
+  reg_t pc_alignment_mask() const {
+    return ~(reg_t)(ialign() == 16 ? 0 : 2);
   }
   void set_vxsat() {
     state.vxsat->write(1);
@@ -383,6 +400,7 @@ private:
   state_t state;
   uint32_t id;
   unsigned xlen;
+  unsigned ibytes;
   unsigned max_vaddr_bits;
   bool histogram_enabled;
   bool log_commits_enabled;
@@ -410,6 +428,7 @@ private:
   void register_insn(insn_desc_t, std::vector<insn_desc_t>& pool);
 
   void enter_debug_mode(uint8_t cause, uint8_t ext_cause);
+  void enter_critical_error_state();
 
   void debug_output_log(std::stringstream *s); // either output to interactive user or write to log file
 
