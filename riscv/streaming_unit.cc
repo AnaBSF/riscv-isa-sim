@@ -204,10 +204,7 @@ PredicateMode streamRegister_t<T>::getPredMode() const {
 /* FOR DEBUGGING*/
 template <typename T>
 void streamRegister_t<T>::printRegN(char *str) {
-    if (registerN >= 0) {
-        fprintf(stderr, ">>> UVE Register u%ld %s <<<\n", registerN, str);
-    } else
-        fprintf(stderr, ">>> Register number not set for debugging. %s<<<", str);
+    fprintf(stderr, ">>> Register number not set for debugging. %s<<<", str);
 }
 
 template <typename T>
@@ -347,7 +344,7 @@ void streamRegister_t<T>::updateIteration() {
                     it->second.modDimension(dimensions, elementWidth);
                 }
             }
-            
+
             // Reset EOD flag of current dimension if iteration was successful
             currDim.setEndOfDimension(false);
 
@@ -567,7 +564,7 @@ void streamingUnit_t::makePredRegister(std::vector<uint8_t> elements, size_t pre
     assert_msg("Tried to create predicate with invalid size", elements.size() == predicates.at(predRegister).vLen);
     for (auto &p : elements)
         assert_msg("Invalid values for predicate (must be 0 or 1)", !p || p == 1);
-    predicates.at(predRegister) = predRegister_t{elements, pm};
+    predicates.at(predRegister) = predRegister_t{std::move(elements), pm};
 }
 
 template class streamRegister_t<uint8_t>;

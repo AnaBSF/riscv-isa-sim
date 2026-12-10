@@ -1159,10 +1159,10 @@ static void NOINLINE add_uve_pred_comp_insn(disassembler_t* d, const char* name,
   d->add_insn(new disasm_insn_t(name, match, mask, {&up_rd, &up_rs1, &up_rs2, &upred}));
 }
 
-static void NOINLINE add_uve_pred_comp1_insn(disassembler_t* d, const char* name, uint32_t match, uint32_t mask)
+/*static void NOINLINE add_uve_pred_comp1_insn(disassembler_t* d, const char* name, uint32_t match, uint32_t mask)
 {
   d->add_insn(new disasm_insn_t(name, match, mask, {&up_rd, &up_vs1, &up_xrs2, &upred}));
-}
+}*/
 
 static void NOINLINE add_unknown_insn(disassembler_t* d, const char* name, uint32_t match, uint32_t mask)
 {
@@ -1280,7 +1280,7 @@ void disassembler_t::add_instructions(const isa_parser_t* isa, bool strict)
   #define DEFINE_UA3TYPE(code) add_uve_arith3_insn(this, #code, match_##code, mask_##code);
   #define DEFINE_UPRED(code) add_uve_pred_insn(this, #code, match_##code, mask_##code);
   #define DEFINE_UPRED_COMP(code) add_uve_pred_comp_insn(this, #code, match_##code, mask_##code);
-  #define DEFINE_UPRED_COMP1(code) add_uve_pred_comp1_insn(this, #code, match_##code, mask_##code);
+  //#define DEFINE_UPRED_COMP1(code) add_uve_pred_comp1_insn(this, #code, match_##code, mask_##code);
 
   add_insn(new disasm_insn_t("unimp", match_csrrw|(CSR_CYCLE<<20), 0xffffffff, {}));
   add_insn(new disasm_insn_t("c.unimp", 0, 0xffff, {}));
