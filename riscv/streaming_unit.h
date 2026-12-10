@@ -143,10 +143,8 @@ struct predRegister_t {
     static constexpr size_t elementWidth = sizeof(uint8_t);
     static constexpr size_t vLen = registerLength / elementWidth;
 
-    predRegister_t(std::vector<uint8_t> e = std::vector<uint8_t>(vLen), PredicateMode pm = PredicateMode::Merging) {
-        elements = e;
-        predMode = pm;
-    }
+    predRegister_t(std::vector<uint8_t> e = std::vector<uint8_t>(vLen), PredicateMode pm = PredicateMode::Merging)
+        : elements(std::move(e)), predMode(pm) {}
 
     std::vector<uint8_t> getPredicate() const;
 
