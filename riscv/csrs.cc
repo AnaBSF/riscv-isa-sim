@@ -1,5 +1,7 @@
 // See LICENSE for license details.
 
+#include "config.h"
+
 // For std::any_of
 #include <algorithm>
 
@@ -422,10 +424,13 @@ spmpen_csr_t::spmpen_csr_t(processor_t* const proc, const reg_t addr, const reg_
 }
 
 bool spmpen_csr_t::unlogged_write(const reg_t val) noexcept {
+  // Bit k of spmpen enables pmpaddr[n_pmp + k]: that is the numbering
+  // base_pmpaddr_csr_t::match4() and subset_match() read, and the lock that
+  // gates bit k is that same entry's.
   reg_t write_val = 0;
-  for (reg_t i = proc->n_pmp-1; i < state->max_pmp; ++i) {
-    if (!state->pmpaddr[i]->is_locked() && ((val >> i) & 1))
-      write_val |= reg_t(1) << i;
+  for (reg_t k = 0; proc->n_pmp + k < state->max_pmp; ++k) {
+    if (!state->pmpaddr[proc->n_pmp + k]->is_locked() && ((val >> k) & 1))
+      write_val |= reg_t(1) << k;
   }
 
   return basic_csr_t::unlogged_write(write_val);
@@ -468,7 +473,7 @@ bool mseccfg_csr_t::get_sseed() const noexcept {
 bool mseccfg_csr_t::unlogged_write(const reg_t val) noexcept {
   reg_t new_val = read();
 
-  if (proc->n_pmp != 0) {
+  if (proc->n_pmp != 0 && proc->extension_enabled(EXT_SMEPMP)) {
     // pmpcfg.L is 1 in any rule or entry (including disabled entries)
     const bool pmplock_recorded = std::any_of(state->pmpaddr, state->pmpaddr + proc->n_pmp,
         [](const base_pmpaddr_csr_t_p & c) { return c->is_locked(); } );
@@ -487,7 +492,9 @@ bool mseccfg_csr_t::unlogged_write(const reg_t val) noexcept {
   }
 
   if (proc->extension_enabled(EXT_ZKR)) {
-    uint64_t mask = MSECCFG_USEED | MSECCFG_SSEED;
+    reg_t mask =
+      (proc->extension_enabled('U') ? MSECCFG_USEED : 0) |
+      (proc->extension_enabled('S') ? MSECCFG_SSEED : 0);
     new_val = (new_val & ~mask) | (val & mask);
   }
 
@@ -500,6 +507,8 @@ bool mseccfg_csr_t::unlogged_write(const reg_t val) noexcept {
     const reg_t pmm_reserved = 1; // Reserved value of mseccfg.PMM
     reg_t pmm = get_field(val, MSECCFG_PMM);
     new_val = set_field(new_val, MSECCFG_PMM, pmm != pmm_reserved ? pmm : 0);
+    if (get_field(new_val, MSECCFG_PMM) != get_field(read(), MSECCFG_PMM))
+      proc->get_mmu()->flush_tlb();
   }
 
   return basic_csr_t::unlogged_write(new_val);
@@ -509,7 +518,7 @@ bool mseccfg_csr_t::unlogged_write(const reg_t val) noexcept {
 virtualized_csr_t::virtualized_csr_t(processor_t* const proc, csr_t_p orig, csr_t_p virt):
   csr_t(proc, orig->address),
   orig_csr(orig),
-  virt_csr(virt) {
+  virt_csr(std::move(virt)) {
 }
 
 reg_t virtualized_csr_t::read() const noexcept {
@@ -621,6 +630,8 @@ void base_status_csr_t::maybe_flush_tlb(const reg_t newval) noexcept {
        | (has_page ? (MSTATUS_MXR | MSTATUS_SUM) : 0)
       ))
     proc->get_mmu()->flush_tlb();
+  else if ((newval ^ read()) & (MSTATUS_MIE | MSTATUS_SIE))
+    proc->get_mmu()->flush_icache_for_triggers();
 }
 
 namespace {
@@ -660,7 +671,7 @@ reg_t vsstatus_csr_t::read() const noexcept {
 // implement class sstatus_proxy_csr_t
 sstatus_proxy_csr_t::sstatus_proxy_csr_t(processor_t* const proc, const reg_t addr, mstatus_csr_t_p mstatus):
   base_status_csr_t(proc, addr),
-  mstatus(mstatus) {
+  mstatus(std::move(mstatus)) {
 }
 
 bool sstatus_proxy_csr_t::unlogged_write(const reg_t val) noexcept {
@@ -754,10 +765,15 @@ bool mnstatus_csr_t::unlogged_write(const reg_t val) noexcept {
   return basic_csr_t::unlogged_write(new_mnstatus);
 }
 
+void mnstatus_csr_t::clear_nmie() noexcept {
+  basic_csr_t::unlogged_write(read() & ~MNSTATUS_NMIE);
+  log_write();
+}
+
 // implement class rv32_low_csr_t
 rv32_low_csr_t::rv32_low_csr_t(processor_t* const proc, const reg_t addr, csr_t_p orig):
   csr_t(proc, addr),
-  orig(orig) {
+  orig(std::move(orig)) {
 }
 
 reg_t rv32_low_csr_t::read() const noexcept {
@@ -779,7 +795,7 @@ reg_t rv32_low_csr_t::written_value() const noexcept {
 // implement class rv32_high_csr_t
 rv32_high_csr_t::rv32_high_csr_t(processor_t* const proc, const reg_t addr, csr_t_p orig):
   csr_t(proc, addr),
-  orig(orig) {
+  orig(std::move(orig)) {
 }
 
 reg_t rv32_high_csr_t::read() const noexcept {
@@ -809,6 +825,20 @@ void aia_rv32_high_csr_t::verify_permissions(insn_t insn, bool write) const {
 
     if (state->v && !(state->hstateen[0]->read() & HSTATEEN0_AIA))
       throw trap_virtual_instruction(insn.bits());
+  }
+
+  rv32_high_csr_t::verify_permissions(insn, write);
+}
+
+// implement class hedelegh_csr_t
+hedelegh_csr_t::hedelegh_csr_t(processor_t* const proc, const reg_t addr, csr_t_p orig):
+  rv32_high_csr_t(proc, addr, orig) {
+}
+
+void hedelegh_csr_t::verify_permissions(insn_t insn, bool write) const {
+  if (proc->extension_enabled(EXT_SMSTATEEN)) {
+    if ((state->prv < PRV_M) && !(state->mstateen[0]->read() & MSTATEEN0_PRIV113))
+      throw trap_illegal_instruction(insn.bits());
   }
 
   rv32_high_csr_t::verify_permissions(insn, write);
@@ -849,7 +879,6 @@ bool sstatus_csr_t::enabled(const reg_t which) {
 // implement class misa_csr_t
 misa_csr_t::misa_csr_t(processor_t* const proc, const reg_t addr, const reg_t max_isa):
   basic_csr_t(proc, addr, max_isa),
-  max_isa(max_isa),
   write_mask(max_isa & (0  // allow MABFDQCHV bits in MISA to be modified
                         | (1L << ('M' - 'A'))
                         | (1L << ('A' - 'A'))
@@ -903,15 +932,19 @@ bool misa_csr_t::unlogged_write(const reg_t val) noexcept {
   proc->set_extension_enable(EXT_ZBB, (new_misa & (1L << ('B' - 'A'))) || !proc->get_isa().extension_enabled('B'));
   proc->set_extension_enable(EXT_ZBS, (new_misa & (1L << ('B' - 'A'))) || !proc->get_isa().extension_enabled('B'));
 
+  // clear the hypervisor-only bits in MSTATUS while they are still writable
+  if (!new_h && prev_h) {
+    const reg_t new_mstatus = state->mstatus->read() & ~(MSTATUS_GVA | MSTATUS_MPV);
+    state->mstatus->write(new_mstatus);
+    if (state->mstatush) state->mstatush->write(new_mstatus >> 32);  // log mstatush change
+  }
+
   basic_csr_t::unlogged_write(new_misa);
 
   // update the hypervisor-only bits in MEDELEG and other CSRs
   if (!new_h && prev_h) {
     state->medeleg->write(state->medeleg->read());
     if (state->mnstatus) state->mnstatus->write(state->mnstatus->read());
-    const reg_t new_mstatus = state->mstatus->read() & ~(MSTATUS_GVA | MSTATUS_MPV);
-    state->mstatus->write(new_mstatus);
-    if (state->mstatush) state->mstatush->write(new_mstatus >> 32);  // log mstatush change
     state->mie->write_with_mask(MIP_HS_MASK, 0);  // also takes care of hie, sie
     state->mip->write_with_mask(MIP_HS_MASK, 0);  // also takes care of hip, sip, hvip
     state->hstatus->write(0);
@@ -965,6 +998,10 @@ void mip_csr_t::write_with_mask(const reg_t mask, const reg_t val) noexcept {
 
 reg_t mip_csr_t::read() const noexcept {
   return val | state->hvip->basic_csr_t::read() | ((state->mvien->read() & MIP_SEIP) ? 0 : (state->mvip->basic_csr_t::read() & MIP_SEIP));
+}
+
+reg_t mip_csr_t::read_for_write() const noexcept {
+  return (read() & ~MIP_SEIP) | (state->mvip->basic_csr_t::read() & MIP_SEIP);
 }
 
 void mip_csr_t::backdoor_write_with_mask(const reg_t mask, const reg_t val) noexcept {
@@ -1043,7 +1080,7 @@ reg_t generic_int_accessor_t::deleg_mask() const {
 // implement class mip_proxy_csr_t
 mip_proxy_csr_t::mip_proxy_csr_t(processor_t* const proc, const reg_t addr, generic_int_accessor_t_p accr):
   csr_t(proc, addr),
-  accr(accr) {
+  accr(std::move(accr)) {
 }
 
 void mip_proxy_csr_t::verify_permissions(insn_t insn, bool write) const {
@@ -1067,7 +1104,7 @@ bool mip_proxy_csr_t::unlogged_write(const reg_t val) noexcept {
 // implement class mie_proxy_csr_t
 mie_proxy_csr_t::mie_proxy_csr_t(processor_t* const proc, const reg_t addr, generic_int_accessor_t_p accr):
   csr_t(proc, addr),
-  accr(accr) {
+  accr(std::move(accr)) {
 }
 
 void mie_proxy_csr_t::verify_permissions(insn_t insn, bool write) const {
@@ -1139,7 +1176,7 @@ void medeleg_csr_t::verify_permissions(insn_t insn, bool write) const {
 
 bool medeleg_csr_t::unlogged_write(const reg_t val) noexcept {
   const reg_t mask = 0
-    | (proc->extension_enabled(EXT_ZCA) ? 0 : 1 << CAUSE_MISALIGNED_FETCH)
+    | (proc->ialign() == 16 ? 0 : 1 << CAUSE_MISALIGNED_FETCH)
     | (1 << CAUSE_FETCH_ACCESS)
     | (1 << CAUSE_ILLEGAL_INSTRUCTION)
     | (1 << CAUSE_BREAKPOINT)
@@ -1156,6 +1193,7 @@ bool medeleg_csr_t::unlogged_write(const reg_t val) noexcept {
     | (proc->extension_enabled(EXT_ZICNTR)?
         (1 << CAUSE_HARDWARE_ERROR_FAULT) : 0)
     ;
+  proc->get_mmu()->flush_icache_for_triggers();
   return basic_csr_t::unlogged_write(val & mask);
 }
 
@@ -1219,13 +1257,15 @@ bool envcfg_csr_t::unlogged_write(const reg_t val) noexcept {
   if (get_field(adjusted_val, MENVCFG_PMM) != get_field(read(), MENVCFG_PMM))
     proc->get_mmu()->flush_tlb();
 
-  return masked_csr_t::unlogged_write(adjusted_val);
+  bool ret = masked_csr_t::unlogged_write(adjusted_val);
+  state->time->sync();
+  return ret;
 }
 
 // implement class henvcfg_csr_t
 henvcfg_csr_t::henvcfg_csr_t(processor_t* const proc, const reg_t addr, const reg_t mask, const reg_t init, csr_t_p menvcfg):
   envcfg_csr_t(proc, addr, mask, init),
-  menvcfg(menvcfg) {
+  menvcfg(std::move(menvcfg)) {
 }
 
 // implement class base_atp_csr_t and family
@@ -1311,7 +1351,7 @@ wide_counter_csr_t::wide_counter_csr_t(processor_t* const proc, const reg_t addr
   csr_t(proc, addr),
   val(0),
   written(false),
-  config_csr(config_csr) {
+  config_csr(std::move(config_csr)) {
 }
 
 reg_t wide_counter_csr_t::read() const noexcept {
@@ -1373,19 +1413,26 @@ reg_t time_counter_csr_t::read() const noexcept {
     return shadow_val;
 }
 
-void time_counter_csr_t::sync(const reg_t val) noexcept {
-  shadow_val = val;
+void time_counter_csr_t::sync() noexcept {
   if (proc->extension_enabled(EXT_SSTC)) {
     const reg_t mip_val = (shadow_val >= state->stimecmp->read() ? MIP_STIP : 0) |
       (shadow_val + state->htimedelta->read() >= state->vstimecmp->read() ? MIP_VSTIP : 0);
-    const reg_t mask = ((state->menvcfg->read() & MENVCFG_STCE) ? MIP_STIP : 0) | ((state->henvcfg->read() & HENVCFG_STCE) ? MIP_VSTIP : 0);
-    state->mip->backdoor_write_with_mask(mask, mip_val);
+    // STIP is software-writable when menvcfg.STCE = 0, so leave it alone then.
+    // VSTIP is not (hvip.VSTIP is ORed in on read), so clear it when henvcfg.STCE = 0.
+    const reg_t mask = ((state->menvcfg->read() & MENVCFG_STCE) ? MIP_STIP : 0) | MIP_VSTIP;
+    const reg_t vstip = (state->henvcfg->read() & HENVCFG_STCE) ? (mip_val & MIP_VSTIP) : 0;
+    state->mip->backdoor_write_with_mask(mask, (mip_val & MIP_STIP) | vstip);
   }
+}
+
+void time_counter_csr_t::sync(const reg_t val) noexcept {
+  shadow_val = val;
+  sync();
 }
 
 proxy_csr_t::proxy_csr_t(processor_t* const proc, const reg_t addr, csr_t_p delegate):
   csr_t(proc, addr),
-  delegate(delegate) {
+  delegate(std::move(delegate)) {
 }
 
 reg_t proxy_csr_t::read() const noexcept {
@@ -1442,11 +1489,51 @@ mevent_csr_t::mevent_csr_t(processor_t* const proc, const reg_t addr):
 }
 
 bool mevent_csr_t::unlogged_write(const reg_t val) noexcept {
-  const reg_t mask = proc->extension_enabled(EXT_SSCOFPMF) ? MHPMEVENT_OF | MHPMEVENT_MINH
+  const reg_t mask = (proc->extension_enabled(EXT_SSCOFPMF) ? MHPMEVENT_OF | MHPMEVENT_MINH
     | (proc->extension_enabled_const('U') ? MHPMEVENT_UINH : 0)
     | (proc->extension_enabled_const('S') ? MHPMEVENT_SINH : 0)
-    | (proc->extension_enabled('H') ? MHPMEVENT_VUINH | MHPMEVENT_VSINH : 0) : 0;
+    | (proc->extension_enabled('H') ? MHPMEVENT_VUINH | MHPMEVENT_VSINH : 0) : 0)
+    | (proc->extension_enabled_const(EXT_ZIHPM) ? MHPMEVENT_EVENT : 0);
   return basic_csr_t::unlogged_write(val & mask);
+}
+
+hpmcounter_csr_t::hpmcounter_csr_t(processor_t* const proc, const reg_t addr, csr_t_p mevent):
+  csr_t(proc, addr),
+  val(0),
+  mevent(std::move(mevent)) {
+}
+
+reg_t hpmcounter_csr_t::read() const noexcept {
+  return val;
+}
+
+bool hpmcounter_csr_t::unlogged_write(const reg_t val) noexcept {
+  this->val = val;
+  return true;
+}
+
+void hpmcounter_csr_t::count_event() noexcept {
+  const reg_t index = address - CSR_MHPMCOUNTER3 + FIRST_HPMCOUNTER;
+  if (state->mcountinhibit->read() & (reg_t(1) << index))
+    return;
+
+  const reg_t event = mevent->read();
+  const bool sscofpmf = proc->extension_enabled(EXT_SSCOFPMF);
+  if (sscofpmf) {
+    reg_t inhibit = MHPMEVENT_MINH;
+    if (state->prv == PRV_S)
+      inhibit = state->v ? MHPMEVENT_VSINH : MHPMEVENT_SINH;
+    else if (state->prv == PRV_U)
+      inhibit = state->v ? MHPMEVENT_VUINH : MHPMEVENT_UINH;
+    if (event & inhibit)
+      return;
+  }
+
+  const bool overflow = ++val == 0;
+  if (overflow && sscofpmf && !(event & MHPMEVENT_OF)) {
+    mevent->write(event | MHPMEVENT_OF);
+    state->mip->backdoor_write_with_mask(MIP_LCOFIP, MIP_LCOFIP);
+  }
 }
 
 hypervisor_csr_t::hypervisor_csr_t(processor_t* const proc, const reg_t addr):
@@ -1461,7 +1548,7 @@ void hypervisor_csr_t::verify_permissions(insn_t insn, bool write) const {
 
 hideleg_csr_t::hideleg_csr_t(processor_t* const proc, const reg_t addr, csr_t_p mideleg):
   masked_csr_t(proc, addr, MIP_VS_MASK, 0),
-  mideleg(mideleg) {
+  mideleg(std::move(mideleg)) {
 }
 
 reg_t hideleg_csr_t::read() const noexcept {
@@ -1679,8 +1766,8 @@ bool float_csr_t::unlogged_write(const reg_t val) noexcept {
 
 composite_csr_t::composite_csr_t(processor_t* const proc, const reg_t addr, csr_t_p upper_csr, csr_t_p lower_csr, const unsigned upper_lsb):
   csr_t(proc, addr),
-  upper_csr(upper_csr),
-  lower_csr(lower_csr),
+  upper_csr(std::move(upper_csr)),
+  lower_csr(std::move(lower_csr)),
   upper_lsb(upper_lsb) {
 }
 
@@ -1874,14 +1961,18 @@ bool henvcfg_csr_t::unlogged_write(const reg_t val) noexcept {
   return envcfg_csr_t::unlogged_write((masked_csr_t::read() & ~mask) | (val & mask));
 }
 
-stimecmp_csr_t::stimecmp_csr_t(processor_t* const proc, const reg_t addr, const reg_t imask):
-  basic_csr_t(proc, addr, 0), intr_mask(imask) {
+time_sync_csr_t::time_sync_csr_t(processor_t* const proc, const reg_t addr, const reg_t init):
+  basic_csr_t(proc, addr, init) {
 }
 
-bool stimecmp_csr_t::unlogged_write(const reg_t val) noexcept {
-  const reg_t mask = ((state->menvcfg->read() & MENVCFG_STCE) ? MIP_STIP : 0) | ((state->henvcfg->read() & HENVCFG_STCE) ? MIP_VSTIP : 0);
-  state->mip->backdoor_write_with_mask(mask, state->time->read() >= val ? intr_mask : 0);
-  return basic_csr_t::unlogged_write(val);
+bool time_sync_csr_t::unlogged_write(const reg_t val) noexcept {
+  bool ret = basic_csr_t::unlogged_write(val);
+  state->time->sync();
+  return ret;
+}
+
+stimecmp_csr_t::stimecmp_csr_t(processor_t* const proc, const reg_t addr, const reg_t UNUSED imask):
+  time_sync_csr_t(proc, addr, 0) {
 }
 
 void stimecmp_csr_t::verify_permissions(insn_t insn, bool write) const {
@@ -1925,7 +2016,7 @@ void scountovf_csr_t::verify_permissions(insn_t insn, bool write) const {
   if (proc->extension_enabled('H') &&
      (proc->extension_enabled_const(EXT_SMCDELEG) || proc->extension_enabled(EXT_SSCCFG))
   ) {
-    if (state->v && (state->menvcfg->read() & MENVCFG_CDE)) {
+    if (state->v && (state->menvcfg->read() & MENVCFG_CDE) && !write) {
       throw trap_virtual_instruction(insn.bits());
     }
   }
@@ -1936,7 +2027,7 @@ reg_t scountovf_csr_t::read() const noexcept {
   reg_t val = 0;
   for (reg_t i = 0; i < N_HPMCOUNTERS; ++i) {
     bool of = state->mevent[i]->read() & MHPMEVENT_OF;
-    val |= of << (i + FIRST_HPMCOUNTER);
+    val |= reg_t(of) << (i + FIRST_HPMCOUNTER);
   }
 
   /* In M-mode, scountovf bit X is always readable. */
@@ -1957,11 +2048,11 @@ bool scountovf_csr_t::unlogged_write(const reg_t UNUSED val) noexcept {
 
 // implement class jvt_csr_t
 jvt_csr_t::jvt_csr_t(processor_t* const proc, const reg_t addr, const reg_t init):
-  basic_csr_t(proc, addr, init) {
+  masked_csr_t(proc, addr, JVT_BASE, init) {
 }
 
 void jvt_csr_t::verify_permissions(insn_t insn, bool write) const {
-  basic_csr_t::verify_permissions(insn, write);
+  masked_csr_t::verify_permissions(insn, write);
 
   if (!proc->extension_enabled(EXT_ZCMT))
     throw trap_illegal_instruction(insn.bits());
@@ -1996,10 +2087,13 @@ void virtualized_indirect_csr_t::verify_permissions(insn_t insn, bool write) con
 
 sscsrind_reg_csr_t::sscsrind_reg_csr_t(processor_t* const proc, const reg_t addr, csr_t_p iselect) :
   csr_t(proc, addr),
-  iselect(iselect) {
+  iselect(std::move(iselect)) {
 }
 
 void sscsrind_reg_csr_t::verify_permissions(insn_t insn, bool write) const {
+  if (csr_priv == PRV_M && state->prv < PRV_M)
+    throw trap_illegal_instruction(insn.bits());
+
   if (proc->extension_enabled(EXT_SMSTATEEN)) {
     if ((state->prv < PRV_M) && !(state->mstateen[0]->read() & MSTATEEN0_CSRIND))
       throw trap_illegal_instruction(insn.bits());
@@ -2156,11 +2250,34 @@ void srmcfg_csr_t::verify_permissions(insn_t insn, bool write UNUSED) const {
   }
 
   if (state->v)
-      throw trap_virtual_instruction(insn.bits());
+    throw trap_virtual_instruction(insn.bits());
 
-  if (state->prv < PRV_S) {
-    throw trap_illegal_instruction(insn.bits());
+  masked_csr_t::verify_permissions(insn, write);
+}
+
+trigger_masked_csr_t::trigger_masked_csr_t(processor_t* const proc, const reg_t addr, const reg_t mask, const reg_t init):
+  masked_csr_t(proc, addr, mask, init) {
+}
+
+bool trigger_masked_csr_t::unlogged_write(const reg_t val) noexcept {
+  proc->get_mmu()->flush_icache_for_triggers();
+  return masked_csr_t::unlogged_write(val);
+}
+
+context_csr_t::context_csr_t(processor_t* const proc, const reg_t addr, const reg_t mask, const reg_t init):
+  trigger_masked_csr_t(proc, addr, mask, init) {
+}
+
+void context_csr_t::verify_permissions(insn_t insn, bool write UNUSED) const {
+  if (proc->extension_enabled(EXT_SMSTATEEN)) {
+    if ((state->prv < PRV_M) && !(state->mstateen[0]->read() & MSTATEEN0_HCONTEXT))
+      throw trap_illegal_instruction(insn.bits());
+
+    if (state->v && !(state->hstateen[0]->read() & HSTATEEN0_SCONTEXT))
+      throw trap_virtual_instruction(insn.bits());
   }
+
+  masked_csr_t::verify_permissions(insn, write);
 }
 
 hvip_csr_t::hvip_csr_t(processor_t* const proc, const reg_t addr, const reg_t init):
@@ -2182,7 +2299,7 @@ ssp_csr_t::ssp_csr_t(processor_t* const proc, const reg_t addr, const reg_t mask
 
 void ssp_csr_t::verify_permissions(insn_t insn, bool write) const {
   masked_csr_t::verify_permissions(insn, write);
-  DECLARE_XENVCFG_VARS(SSE);
+  auto p = proc;
   require_envcfg(SSE);
 }
 
@@ -2226,9 +2343,14 @@ bool hstatus_csr_t::unlogged_write(const reg_t val) noexcept {
     new_hstatus = set_field(new_hstatus, HSTATUS_VGEIN, new_vgein);
     // update_mip() needs the new VGEIN, so hstatus must be updated first
     bool ret =  basic_csr_t::unlogged_write(new_hstatus);
-    // if vgein = 0, HS controls VSEIP; otherwise IMSIC controls it
-    if (new_vgein && new_vgein != old_vgein)
-      proc->imsic->vs[new_vgein]->update_mip();
+    // if vgein = 0, no guest interrupt file drives VSEIP (HS controls it through hvip);
+    // otherwise the selected IMSIC guest file controls it
+    if (new_vgein != old_vgein) {
+      if (new_vgein)
+        proc->imsic->vs[new_vgein]->update_mip();
+      else
+        state->mip->backdoor_write_with_mask(MIP_VSEIP, 0);
+    }
     return ret;
   }
   return basic_csr_t::unlogged_write(new_hstatus);
@@ -2462,7 +2584,7 @@ bool hgeie_csr_t::unlogged_write(const reg_t val) noexcept {
   return masked_csr_t::unlogged_write(val);
 }
 
-aia_ireg_proxy_csr_t::aia_ireg_proxy_csr_t(processor_t* const proc, const reg_t addr, csr_t_p iselect) : csr_t(proc, addr), iselect(iselect), vs(false), ireg_map(nullptr) {
+aia_ireg_proxy_csr_t::aia_ireg_proxy_csr_t(processor_t* const proc, const reg_t addr, csr_t_p iselect) : csr_t(proc, addr), iselect(std::move(iselect)), vs(false), ireg_map(nullptr) {
   switch (address) {
     case CSR_MIREG: case CSR_SIREG:
       ireg_map = proc->imsic->register_iprio(proc, address);
@@ -2510,8 +2632,11 @@ void aia_ireg_proxy_csr_t::verify_permissions(insn_t insn, bool write) const {
       throw trap_illegal_instruction(insn.bits());
   }
   if (proc->extension_enabled(EXT_SMSTATEEN)) {
+    // if iselect is iprio and mSTATEEN_AIA not set
+    if (state->prv < PRV_M && isel >= SISELECT_IPRIO && isel <= SISELECT_IPRIO_TOP && !(state->mstateen[0]->read() & MSTATEEN0_AIA))
+      throw trap_illegal_instruction(insn.bits());
     // if iselect >= IMSIC and xSTATEEN_IMSIC not set
-    if (!state->v && state->prv < PRV_M && isel >= SISELECT_IMSIC && isel <= SISELECT_IMSIC_TOP && !(state->mstateen[0]->read() & MSTATEEN0_IMSIC))
+    if (state->prv < PRV_M && isel >= SISELECT_IMSIC && isel <= SISELECT_IMSIC_TOP && !(state->mstateen[0]->read() & MSTATEEN0_IMSIC))
       throw trap_illegal_instruction(insn.bits());
     if (state->v && isel >= VSISELECT_IMSIC && isel <= VSISELECT_IMSIC_TOP && !(state->hstateen[0]->read() & HSTATEEN0_IMSIC))
       throw trap_virtual_instruction(insn.bits());
@@ -2574,6 +2699,12 @@ bool topei_csr_t::unlogged_write(const reg_t UNUSED val) noexcept {
   return true;
 }
 
+// Whether hstatus.VGEIN names an implemented guest interrupt file.
+static bool hstatus_vgein_valid(const state_t* state, const processor_t* proc) {
+  reg_t vgein = get_field(state->hstatus->read(), HSTATUS_VGEIN);
+  return vgein && proc->imsic->vgein_valid(vgein);
+}
+
 void nonvirtual_stopei_csr_t::verify_permissions(insn_t insn, bool write) const {
   if (proc->extension_enabled(EXT_SMSTATEEN)) {
     if ((state->prv < PRV_M) && !(state->mstateen[0]->read() & MSTATEEN0_IMSIC))
@@ -2585,10 +2716,15 @@ void nonvirtual_stopei_csr_t::verify_permissions(insn_t insn, bool write) const 
 
   // If the hart has an IMSIC, then when bit 9 of mvien is one, attempts from S-mode to explicitly
   // access the supervisor-level interrupt file raise an illegal instruction exception.
-  if (state->prv < PRV_M && (state->mvien->read() & MIP_SEIP))
+  // From VS-mode, stopei is really vstopei, a guest interrupt file, which mvien does not affect.
+  if (state->prv < PRV_M && !state->v && (state->mvien->read() & MIP_SEIP))
     throw trap_illegal_instruction(insn.bits());
 
   csr_t::verify_permissions(insn, write);
+
+  // From VS-mode, stopei is really vstopei, so VGEIN must be valid
+  if (state->v && !hstatus_vgein_valid(state, proc))
+    throw trap_virtual_instruction(insn.bits());
 }
 
 void vstopei_csr_t::verify_permissions(insn_t insn, bool write) const {
@@ -2603,8 +2739,7 @@ void vstopei_csr_t::verify_permissions(insn_t insn, bool write) const {
   csr_t::verify_permissions(insn, write);
 
   // VGEIN must be valid
-  reg_t vgein = get_field(state->hstatus->read(), HSTATUS_VGEIN);
-  if (!vgein || !proc->imsic->vgein_valid(vgein)) {
+  if (!hstatus_vgein_valid(state, proc)) {
     if (state->v)
       throw trap_virtual_instruction(insn.bits());
     else
