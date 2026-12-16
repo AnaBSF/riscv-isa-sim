@@ -2,6 +2,9 @@
 #include "mmu.h"
 #include "processor.h"
 
+#include <iomanip>
+#include <sstream>
+
 #define gMMU(p) (*(p->get_mmu()))
 
 template <typename T>
@@ -402,7 +405,6 @@ void streamRegister_t<T>::updateAsLoad() {
 
     // std::cout << "u" << registerN << ": Loading values." << std::endl;
 
-    auto &file = su->vectorOutputFiles.at(registerN);
     // do {
     // std::cout << "u" << registerN << ": Loading values. > " << g++ << std::endl;
     while (eCount < max && tryGenerateAddress(offset)) {
@@ -426,11 +428,7 @@ void streamRegister_t<T>::updateAsLoad() {
         ++validElements;
 
         // Format and write the raw bit pattern in Hexadecimal
-        file << std::hex << std::uppercase << std::setfill('0')
-             << std::setw(sizeof(ElementsType) * 2)
-             << (sizeof(ElementsType) == 1 ? static_cast<int>(value) : value)
-             << std::dec // Restore stream to decimal mode for future writes
-             << std::endl;
+        logElement(value);
 
         for (size_t i = 0; i < dimensions.size(); i++)
             setSGModsNotApplied(i);
@@ -475,8 +473,6 @@ void streamRegister_t<T>::updateAsStore() {
     */
     // do {
 
-    auto &file = su->vectorOutputFiles.at(registerN);
-
     while (eCount < validElements && tryGenerateAddress(offset)) {
         // auto value = elements.front();
         // elements.erase(elements.begin());
@@ -498,11 +494,7 @@ void streamRegister_t<T>::updateAsStore() {
         ++eCount;
 
         // Format and write the raw bit pattern in Hexadecimal
-        file << std::hex << std::uppercase << std::setfill('0')
-             << std::setw(sizeof(ElementsType) * 2)
-             << (sizeof(ElementsType) == 1 ? static_cast<int>(value) : value)
-             << std::dec // Restore stream to decimal mode for future writes
-             << std::endl;
+        logElement(value);
 
         if (tryGenerateAddress(offset) && eCount < validElements) {
             updateIteration(); // reset EOD flags and iterate stream
@@ -519,6 +511,16 @@ void streamRegister_t<T>::updateAsStore() {
     //} while (eCount == 0 /*&& tryGenerateAddress(offset)*/);
 }
 
+template <typename T>
+void streamRegister_t<T>::logElement(ElementsType value) {
+    std::ostringstream line;
+    line << std::hex << std::uppercase << std::setfill('0')
+         << std::setw(sizeof(ElementsType) * 2)
+         << (sizeof(ElementsType) == 1 ? static_cast<int>(value) : value)
+         << '\n';
+    su->logElement(registerN, line.str());
+}
+
 std::vector<uint8_t> predRegister_t::getPredicate() const {
     return elements;
 }
@@ -529,6 +531,38 @@ PredicateMode predRegister_t::getPredMode() const {
 
 void predRegister_t::setPredMode(const PredicateMode pm) {
     predMode = pm;
+}
+
+void streamingUnit_t::beginInsn() {
+    insnSnapshot.emplace(snapshot_t{registers, predicates, EODTable});
+}
+
+void streamingUnit_t::commitInsn() {
+    insnSnapshot.reset();
+    for (size_t i = 0; i < registerCount; ++i) {
+        if (!pendingLog[i].empty()) {
+            vectorOutputFiles[i] << pendingLog[i] << std::flush;
+            pendingLog[i].clear();
+        }
+    }
+}
+
+void streamingUnit_t::abortInsn() {
+    if (insnSnapshot) {
+        registers = std::move(insnSnapshot->registers);
+        predicates = std::move(insnSnapshot->predicates);
+        EODTable = insnSnapshot->EODTable;
+        insnSnapshot.reset();
+    }
+    for (auto &l : pendingLog)
+        l.clear();
+}
+
+void streamingUnit_t::logElement(size_t reg, const std::string &line) {
+    if (insnSnapshot)
+        pendingLog.at(reg) += line;
+    else
+        vectorOutputFiles.at(reg) << line << std::flush;
 }
 
 void streamingUnit_t::updateEODTable(const size_t stream) {

@@ -5,7 +5,12 @@
 
 #define DECODE_MACRO_USAGE_LOGGED 0
 
+// UVE_INSN_FLAG is substituted by the build (riscv.mk.in) with true for UVE
+// instructions and false for all others. For UVE instructions the guard
+// snapshots the streaming unit and rolls it back if the instruction traps,
+// so that the re-executed instruction sees the stream state it started with.
 #define PROLOGUE \
+  uveReplayGuard_t<UVE_INSN_FLAG> uve_replay_guard(p->SU); \
   reg_t npc = sext_xlen(pc + INSN_LENGTH(OPCODE)); \
   if (p->ialign() == 32) assume(INSN_LENGTH(OPCODE) % 4 == 0)
 
