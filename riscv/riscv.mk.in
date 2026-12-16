@@ -2289,7 +2289,7 @@ insn_list.h: $(src_dir)/riscv/riscv.mk.in
 	mv $@.tmp $@
 
 $(riscv_gen_srcs): %.cc: insns/%.h insn_template.cc
-	sed 's/NAME/$(subst .cc,,$@)/' $(src_dir)/riscv/insn_template.cc | sed 's/OPCODE/$(call get_opcode,$(src_dir)/riscv/encoding.h,$(subst .cc,,$@))/' > $@
+	sed 's/NAME/$(subst .cc,,$@)/' $(src_dir)/riscv/insn_template.cc | sed 's/OPCODE/$(call get_opcode,$(src_dir)/riscv/encoding.h,$(subst .cc,,$@))/' | sed 's/UVE_INSN_FLAG/$(if $(filter $(subst .cc,,$@),$(riscv_insn_ext_uve)),true,false)/' > $@
 
 riscv_junk = \
 	$(riscv_gen_srcs) \

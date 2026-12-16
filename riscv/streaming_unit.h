@@ -4,6 +4,10 @@
 #include "descriptors.h"
 #include "helpers.h"
 
+#include <exception>
+#include <optional>
+#include <string>
+
 /* Necessary for using MMU */
 class processor_t;
 class streamingUnit_t;
@@ -134,6 +138,7 @@ private:
     void updateIteration();
     void updateAsLoad();
     void updateAsStore();
+    void logElement(ElementsType value);
 };
 
 /* --- Predicate Registers --- */
@@ -187,6 +192,29 @@ struct streamingUnit_t {
 
     std::array<std::ofstream, registerCount> vectorOutputFiles;
 
+    /* --- Precise traps for UVE instructions ---
+    A UVE instruction updates stream state (iterators, EOD flags, register
+    contents, and the logs/stream_reg_N.out files) element by element while it
+    performs its memory accesses. If one of those accesses traps (e.g. a page
+    fault on first touch), Spike handles the trap and re-executes the
+    instruction, so every side effect of the aborted attempt must be undone.
+    beginInsn() snapshots the whole unit (an aborted instruction may have
+    advanced other streams too: sources, indirect/scatter-gather modifier
+    streams); abortInsn() restores it and discards the buffered log lines;
+    commitInsn() writes the buffered log lines to their files. */
+    struct snapshot_t {
+        std::array<RegisterType, registerCount> registers;
+        std::array<predRegister_t, predRegCount> predicates;
+        std::array<std::array<bool, maxDimensions>, registerCount> EODTable;
+    };
+
+    void beginInsn();
+    void commitInsn();
+    void abortInsn();
+    /* Appends one formatted line to stream register reg's log file. Inside a
+    UVE instruction the line is buffered until the instruction commits. */
+    void logElement(size_t reg, const std::string &line);
+
     streamingUnit_t(const std::string &baseFolder = "./logs") {
         predicates.at(0).elements = std::vector<uint8_t>(predicates.at(0).vLen, 1);
 
@@ -214,6 +242,38 @@ struct streamingUnit_t {
         assert_msg("Tried to use a predicate register index higher than the available predicate registers.", predRegister < predRegCount);
         return std::visit([op = std::move(op)](auto &reg) { return op(reg); }, predicates.at(predRegister));
     }
+
+private:
+    std::optional<snapshot_t> insnSnapshot;
+    std::array<std::string, registerCount> pendingLog;
+};
+
+/* Placed in the prologue of every generated instruction function (see
+insn_template.cc). Only UVE instructions (Enabled == true) pay for it: the
+snapshot is taken on entry and rolled back if the instruction body exits via an
+exception (trap_t, trigger, ...), i.e. if the instruction did not complete. */
+template <bool Enabled>
+struct uveReplayGuard_t {
+    explicit uveReplayGuard_t(streamingUnit_t &) {}
+};
+
+template <>
+struct uveReplayGuard_t<true> {
+    explicit uveReplayGuard_t(streamingUnit_t &su) : su(su), exceptions(std::uncaught_exceptions()) {
+        su.beginInsn();
+    }
+    ~uveReplayGuard_t() {
+        if (std::uncaught_exceptions() > exceptions)
+            su.abortInsn();
+        else
+            su.commitInsn();
+    }
+    uveReplayGuard_t(const uveReplayGuard_t &) = delete;
+    uveReplayGuard_t &operator=(const uveReplayGuard_t &) = delete;
+
+private:
+    streamingUnit_t &su;
+    int exceptions;
 };
 
 #endif // STREAMING_UNIT_HPP
