@@ -2,6 +2,7 @@
 
 #include "cachesim.h"
 #include "common.h"
+#include <cctype>
 #include <cstdlib>
 #include <iostream>
 #include <iomanip>
@@ -17,8 +18,20 @@ static void help()
   std::cerr << "Cache configurations must be of the form" << std::endl;
   std::cerr << "  sets:ways:blocksize" << std::endl;
   std::cerr << "where sets, ways, and blocksize are positive integers, with" << std::endl;
-  std::cerr << "sets and blocksize both powers of two and blocksize at least 8." << std::endl;
+  std::cerr << "sets and blocksize both powers of two and blocksize at least 8," << std::endl;
+  std::cerr << "and at most 4 GiB in total." << std::endl;
   exit(1);
+}
+
+static size_t parse_field(const char* s, char delim)
+{
+  char* end;
+  if (!isdigit((unsigned char)*s))
+    help();
+  size_t n = strtoull(s, &end, 10);
+  if (*end != delim)
+    help();
+  return n;
 }
 
 cache_sim_t* cache_sim_t::construct(const char* config, const char* name)
@@ -28,9 +41,9 @@ cache_sim_t* cache_sim_t::construct(const char* config, const char* name)
   const char* bp = strchr(wp, ':');
   if (!bp++) help();
 
-  size_t sets = atoi(std::string(config, wp).c_str());
-  size_t ways = atoi(std::string(wp, bp).c_str());
-  size_t linesz = atoi(bp);
+  size_t sets = parse_field(config, ':');
+  size_t ways = parse_field(wp, ':');
+  size_t linesz = parse_field(bp, '\0');
 
   if (ways > 4 /* empirical */ && sets == 1)
     return new fa_cache_sim_t(ways, linesz, name);
@@ -42,6 +55,8 @@ void cache_sim_t::init()
   if (sets == 0 || (sets & (sets-1)))
     help();
   if (linesz < 8 || (linesz & (linesz-1)))
+    help();
+  if (ways == 0 || ways > (uint64_t(1) << 32) / sets / linesz)
     help();
 
   idx_shift = 0;
@@ -120,8 +135,18 @@ uint64_t cache_sim_t::victimize(uint64_t addr)
 
 void cache_sim_t::access(uint64_t addr, size_t bytes, bool store)
 {
-  store ? write_accesses++ : read_accesses++;
   (store ? bytes_written : bytes_read) += bytes;
+
+  // An access may span several lines; touch every line it intersects.
+  // Step by offset from the first line so the loop cannot wrap at 2^64.
+  uint64_t first = addr & -uint64_t(linesz);
+  for (uint64_t offset = 0; offset < addr - first + bytes; offset += linesz)
+    access_line(first + offset, store);
+}
+
+void cache_sim_t::access_line(uint64_t addr, bool store)
+{
+  store ? write_accesses++ : read_accesses++;
 
   uint64_t* hit_way = check_tag(addr);
   if (likely(hit_way != NULL))
@@ -132,6 +157,7 @@ void cache_sim_t::access(uint64_t addr, size_t bytes, bool store)
   }
 
   store ? write_misses++ : read_misses++;
+
   if (log)
   {
     std::cerr << name << " "
