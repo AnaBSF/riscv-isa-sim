@@ -13,6 +13,7 @@
 #include <map>
 #include <iostream>
 #include <iomanip>
+#include <cerrno>
 #include <climits>
 #include <cinttypes>
 #include <cassert>
@@ -520,6 +521,20 @@ reg_t sim_t::get_reg(const std::vector<std::string>& args)
   return p->get_state()->XPR[r];
 }
 
+// Look up a register by ABI name or by decimal number. Returns n when the
+// text is neither, so a malformed name is not read as register 0.
+static size_t parse_reg_index(const std::string& str, const char* const* names, size_t n)
+{
+  size_t r = std::find(names, names + n, str) - names;
+  if (r == n) {
+    char *end;
+    unsigned long num = strtoul(str.c_str(), &end, 10);
+    if (end != str.c_str() && !*end && num < n)
+      r = num;
+  }
+  return r;
+}
+
 freg_t sim_t::get_freg(const std::vector<std::string>& args, int size)
 {
   if (args.size() != 2)
@@ -527,9 +542,7 @@ freg_t sim_t::get_freg(const std::vector<std::string>& args, int size)
 
   processor_t *p = get_core(args[0]);
   if (p->extension_enabled(EXT_ZFINX)) {
-    size_t r = std::find(xpr_name, xpr_name + NXPR, args[1]) - xpr_name;
-    if (r == NXPR)
-      r = atoi(args[1].c_str());
+    size_t r = parse_reg_index(args[1], xpr_name, NXPR);
     if (r >= NXPR)
       throw trap_interactive();
     if ((p->get_xlen() == 32) && (size == 64)) {
@@ -540,9 +553,7 @@ freg_t sim_t::get_freg(const std::vector<std::string>& args, int size)
       return {p->get_state()->XPR[r] | ~(((uint64_t)-1) >> (64 - size)) ,(uint64_t)-1};
     }
   } else {
-    size_t r = std::find(fpr_name, fpr_name + NFPR, args[1]) - fpr_name;
-    if (r == NFPR)
-      r = atoi(args[1].c_str());
+    size_t r = parse_reg_index(args[1], fpr_name, NFPR);
     if (r >= NFPR)
       throw trap_interactive();
     return p->get_state()->FPR[r];
@@ -675,6 +686,21 @@ void sim_t::interactive_fregd(const std::string& cmd, const std::vector<std::str
   out << (isBoxedF64(f.r) ? f.d : NAN) << std::endl;
 }
 
+static reg_t parse_hex_addr(const std::string& str)
+{
+  char *end;
+  errno = 0;
+  reg_t addr = strtol(str.c_str(), &end, 16);
+  if (addr == LONG_MAX) {
+    errno = 0;
+    addr = strtoul(str.c_str(), &end, 16);
+  }
+  // No digits, trailing characters, or a value that does not fit.
+  if (end == str.c_str() || *end || errno == ERANGE)
+    throw trap_interactive();
+  return addr;
+}
+
 reg_t sim_t::get_mem(const std::vector<std::string>& args)
 {
   if (args.size() != 1 && args.size() != 2)
@@ -689,9 +715,7 @@ reg_t sim_t::get_mem(const std::vector<std::string>& args)
     addr_str = args[1];
   }
 
-  reg_t addr = strtol(addr_str.c_str(),NULL,16);
-  if (addr == LONG_MAX)
-    addr = strtoul(addr_str.c_str(),NULL,16);
+  reg_t addr = parse_hex_addr(addr_str);
 
   reg_t val;
   switch (addr % 8)
@@ -737,7 +761,7 @@ void sim_t::interactive_str(const std::string& cmd, const std::vector<std::strin
     addr_str = args[1];
   }
 
-  reg_t addr = strtol(addr_str.c_str(),NULL,16);
+  reg_t addr = parse_hex_addr(addr_str);
 
   std::ostream out(sout_.rdbuf());
 
@@ -792,6 +816,9 @@ void sim_t::interactive_until(const std::string& cmd, const std::vector<std::str
 
   if (func == NULL)
     throw trap_interactive();
+
+  if (func == &sim_t::get_mem)
+    parse_hex_addr(args2.back()); // make sure the address is a valid number
 
   for (size_t i = 0; i < INTERLEAVE; i++)
   {

@@ -1782,19 +1782,22 @@ void disassembler_t::add_instructions(const isa_parser_t* isa, bool strict)
     DEFINE_FRTYPE(fsgnj_h);
     DEFINE_FRTYPE(fsgnjn_h);
     DEFINE_FRTYPE(fsgnjx_h);
-    DEFINE_XFTYPE(fcvt_h_l);
-    DEFINE_XFTYPE(fcvt_h_lu);
     DEFINE_XFTYPE(fcvt_h_w);
     DEFINE_XFTYPE(fcvt_h_wu);
     DEFINE_XFTYPE(fcvt_h_wu);
-    DEFINE_FXTYPE(fcvt_l_h);
-    DEFINE_FXTYPE(fcvt_lu_h);
     DEFINE_FXTYPE(fcvt_w_h);
     DEFINE_FXTYPE(fcvt_wu_h);
     DEFINE_FXTYPE(fclass_h);
     DEFINE_FX2TYPE(feq_h);
     DEFINE_FX2TYPE(flt_h);
     DEFINE_FX2TYPE(fle_h);
+
+    if (xlen_eq(64)) {
+      DEFINE_XFTYPE(fcvt_h_l);
+      DEFINE_XFTYPE(fcvt_h_lu);
+      DEFINE_FXTYPE(fcvt_l_h);
+      DEFINE_FXTYPE(fcvt_lu_h);
+    }
   }
 
   if (ext_enabled(EXT_ZHINX)) {
@@ -1812,19 +1815,22 @@ void disassembler_t::add_instructions(const isa_parser_t* isa, bool strict)
     DEFINE_RTYPE(fsgnj_h);
     DEFINE_RTYPE(fsgnjn_h);
     DEFINE_RTYPE(fsgnjx_h);
-    DEFINE_R1TYPE(fcvt_h_l);
-    DEFINE_R1TYPE(fcvt_h_lu);
     DEFINE_R1TYPE(fcvt_h_w);
     DEFINE_R1TYPE(fcvt_h_wu);
     DEFINE_R1TYPE(fcvt_h_wu);
-    DEFINE_R1TYPE(fcvt_l_h);
-    DEFINE_R1TYPE(fcvt_lu_h);
     DEFINE_R1TYPE(fcvt_w_h);
     DEFINE_R1TYPE(fcvt_wu_h);
     DEFINE_R1TYPE(fclass_h);
     DEFINE_RTYPE(feq_h);
     DEFINE_RTYPE(flt_h);
     DEFINE_RTYPE(fle_h);
+
+    if (xlen_eq(64)) {
+      DEFINE_R1TYPE(fcvt_h_l);
+      DEFINE_R1TYPE(fcvt_h_lu);
+      DEFINE_R1TYPE(fcvt_l_h);
+      DEFINE_R1TYPE(fcvt_lu_h);
+    }
   }
 
   if (ext_enabled(EXT_ZFHMIN)) {
@@ -1880,19 +1886,22 @@ void disassembler_t::add_instructions(const isa_parser_t* isa, bool strict)
     DEFINE_FR1TYPE(fcvt_d_q);
     DEFINE_FR1TYPE(fcvt_q_s);
     DEFINE_FR1TYPE(fcvt_q_d);
-    DEFINE_XFTYPE(fcvt_q_l);
-    DEFINE_XFTYPE(fcvt_q_lu);
     DEFINE_XFTYPE(fcvt_q_w);
     DEFINE_XFTYPE(fcvt_q_wu);
     DEFINE_XFTYPE(fcvt_q_wu);
-    DEFINE_FXTYPE(fcvt_l_q);
-    DEFINE_FXTYPE(fcvt_lu_q);
     DEFINE_FXTYPE(fcvt_w_q);
     DEFINE_FXTYPE(fcvt_wu_q);
     DEFINE_FXTYPE(fclass_q);
     DEFINE_FX2TYPE(feq_q);
     DEFINE_FX2TYPE(flt_q);
     DEFINE_FX2TYPE(fle_q);
+
+    if (xlen_eq(64)) {
+      DEFINE_XFTYPE(fcvt_q_l);
+      DEFINE_XFTYPE(fcvt_q_lu);
+      DEFINE_FXTYPE(fcvt_l_q);
+      DEFINE_FXTYPE(fcvt_lu_q);
+    }
   }
 
   if (ext_enabled(EXT_ZFBFMIN)) {
@@ -2603,7 +2612,7 @@ void disassembler_t::add_instructions(const isa_parser_t* isa, bool strict)
     DISASM_INSN("c.mop.15", c_mop_15, 0, {});
   }
 
-  if (ext_enabled(EXT_ZKND) || ext_enabled(EXT_ZKNE)) {
+  if ((ext_enabled(EXT_ZKND) || ext_enabled(EXT_ZKNE)) && xlen_eq(64)) {
     DISASM_INSN("aes64ks1i", aes64ks1i, 0, {&xrd, &xrs1, &rcon});
     DEFINE_RTYPE(aes64ks2);
   }
@@ -2776,14 +2785,21 @@ void disassembler_t::add_instructions(const isa_parser_t* isa, bool strict)
   }
 
   if (ext_enabled(EXT_ZALASR)) {
-    DEFINE_XLOAD_BASE(lb_aq);
-    DEFINE_XLOAD_BASE(lh_aq);
-    DEFINE_XLOAD_BASE(lw_aq);
-    DEFINE_XLOAD_BASE(ld_aq);
-    DEFINE_XSTORE_BASE(sb_rl);
-    DEFINE_XSTORE_BASE(sh_rl);
-    DEFINE_XSTORE_BASE(sw_rl);
-    DEFINE_XSTORE_BASE(sd_rl);
+    // A load-acquire/store-release with both aq and rl set is <name>.aqrl.
+    #define DEFINE_ZALASR(name, code, ...) \
+      add_insn(new disasm_insn_t(name ".aqrl", match_##code | (0x3 << 25), mask_##code | (0x3 << 25), __VA_ARGS__)); \
+      DISASM_INSN(#code, code, 0, __VA_ARGS__)
+    DEFINE_ZALASR("lb", lb_aq, {&xrd, &base_only_address});
+    DEFINE_ZALASR("lh", lh_aq, {&xrd, &base_only_address});
+    DEFINE_ZALASR("lw", lw_aq, {&xrd, &base_only_address});
+    DEFINE_ZALASR("sb", sb_rl, {&xrs2, &base_only_address});
+    DEFINE_ZALASR("sh", sh_rl, {&xrs2, &base_only_address});
+    DEFINE_ZALASR("sw", sw_rl, {&xrs2, &base_only_address});
+    if (xlen_eq(64)) {
+      DEFINE_ZALASR("ld", ld_aq, {&xrd, &base_only_address});
+      DEFINE_ZALASR("sd", sd_rl, {&xrs2, &base_only_address});
+    }
+    #undef DEFINE_ZALASR
   }
 
   if (ext_enabled(EXT_ZICFISS)) {
@@ -3318,13 +3334,13 @@ void disassembler_t::add_instructions(const isa_parser_t* isa, bool strict)
       DEFINE_RTYPE(mhracc);
       DEFINE_RTYPE(mhraccu);
       DEFINE_RTYPE(mhraccsu);
+      DEFINE_RTYPE(mqacc_h00);
+      DEFINE_RTYPE(mqacc_h01);
+      DEFINE_RTYPE(mqacc_h11);
+      DEFINE_RTYPE(mqracc_h00);
+      DEFINE_RTYPE(mqracc_h01);
+      DEFINE_RTYPE(mqracc_h11);
     }
-    DEFINE_RTYPE(mqacc_h00);
-    DEFINE_RTYPE(mqacc_h01);
-    DEFINE_RTYPE(mqacc_h11);
-    DEFINE_RTYPE(mqracc_h00);
-    DEFINE_RTYPE(mqracc_h01);
-    DEFINE_RTYPE(mqracc_h11);
 
     // R1-type instructions (rd, rs1) - unary ops
     DEFINE_R1TYPE(abs);
@@ -3611,10 +3627,10 @@ void disassembler_t::add_instructions(const isa_parser_t* isa, bool strict)
     DISASM_INSN("pnsrli.b", pnsrli_b, 0, {&xrd, &xrs1_p, &shamth});
     DISASM_INSN("pnsrli.h", pnsrli_h, 0, {&xrd, &xrs1_p, &shamtw});
     // Type 1: rdp - Widening immediate (rdp is pair, rs1 normal)
-    DISASM_INSN("pwslli.b", pwslli_b, 0, {&xrd_p, &xrs1, &shamtb});
-    DISASM_INSN("pwslli.h", pwslli_h, 0, {&xrd_p, &xrs1, &shamth});
-    DISASM_INSN("pwslai.b", pwslai_b, 0, {&xrd_p, &xrs1, &shamtb});
-    DISASM_INSN("pwslai.h", pwslai_h, 0, {&xrd_p, &xrs1, &shamth});
+    DISASM_INSN("pwslli.b", pwslli_b, 0, {&xrd_p, &xrs1, &shamth});
+    DISASM_INSN("pwslli.h", pwslli_h, 0, {&xrd_p, &xrs1, &shamtw});
+    DISASM_INSN("pwslai.b", pwslai_b, 0, {&xrd_p, &xrs1, &shamth});
+    DISASM_INSN("pwslai.h", pwslai_h, 0, {&xrd_p, &xrs1, &shamtw});
 
     // Packed load-immediate instructions (rd, imm) - Type 1: rdp for _db, _dh
     DISASM_INSN("pli.b", pli_b, 0, {&xrd, &p_imm8});
